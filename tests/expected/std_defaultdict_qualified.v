@@ -1,21 +1,22 @@
 module main
 
 import datatypes
+import pyrt
 
 fn main_func() {
 	mut d := map[string]int{}
 	for w in ['a', 'b', 'a'] {
 		d[w] = py2v_integer_add1(d[w], 1, 'std_defaultdict_qualified.py:7', 'addition')
 	}
-	println((d['a']).str() + ' ' + (d['b']).str())
+	println((pyrt.defaultdict_get_int(mut d, 'a')).str() + ' ' + (pyrt.defaultdict_get_int(mut d, 'b')).str())
 	mut g := map[string][]int{}
 	g['x'] << 1
 	g['x'] << 2
-	println(g['x'])
+	println(pyrt.defaultdict_get_int_list(mut g, 'x'))
 	for k, n in d {
 		println('${k} ${n}')
 	}
-	println((d['q']).str() + ' ' + (g['y']).str())
+	println((pyrt.defaultdict_get_int(mut d, 'q')).str() + ' ' + (pyrt.defaultdict_get_int_list(mut g, 'y')).str())
 }
 
 @[noreturn]

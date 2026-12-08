@@ -1,25 +1,30 @@
 module main
 
 import datatypes
+import pyrt
 
 fn main_func() {
 	mut count := map[string]int{}
 	for w in ['a', 'b', 'a', 'c', 'a'] {
 		count[w] = py2v_integer_add1(count[w], 1, 'std_defaultdict_ann.py:7', 'addition')
 	}
-	println((count['a']).str() + ' ' + (count.len).str())
+	println((pyrt.defaultdict_get_int(mut count, 'a')).str() + ' ' + (count.len).str())
 	mut groups := map[string][]int{}
 	for i, k in ['x', 'y', 'x'] {
 		groups[k] << i
 	}
-	println((groups['x']).str() + ' ' + (groups['y']).str())
+	println((pyrt.defaultdict_get_int_list(mut groups, 'x')).str() + ' ' + (pyrt.defaultdict_get_int_list(mut groups, 'y')).str())
 	mut names := map[string]string{}
 	names['k'] += 'v'
-	println((names['k']).str() + ' ' + (if names['missing'] == '' { 'True' } else { 'False' }).str())
+	println((pyrt.defaultdict_get_string(mut names, 'k')).str() + ' ' + (if pyrt.defaultdict_get_string(mut names, 'missing') == '' {
+		'True'
+	} else {
+		'False'
+	}).str())
 	for k, n in count {
 		println('${k} ${n}')
 	}
-	println(count['zz'])
+	println(pyrt.defaultdict_get_int(mut count, 'zz'))
 }
 
 @[noreturn]

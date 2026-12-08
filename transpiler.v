@@ -12351,6 +12351,13 @@ fn (mut t VTranspiler) visit_call_at(original Call, permit WideSink, permit_type
 	}
 
 	// Try builtin dispatch
+	if fname in ['print', 'str', 'repr'] && !t.is_bound_in_scope(fname) && fname !in t.module_functions {
+		for i, arg in node.args {
+			text := t.defaultdict_text(arg, true) or { continue }
+			if fname != 'print' && node.args.len == 1 { return text }
+			vargs[i] = text
+		}
+	}
 	result, handled := dispatch_builtin(mut t, fname, node, vargs)
 	if handled {
 		return result
@@ -12932,6 +12939,22 @@ fn (t VTranspiler) is_defaultdict_subscript_receiver(expr Expr) bool {
 		return t.defaultdict_vars[(expr.value as Name).id]
 	}
 	return false
+}
+
+// defaultdict_text is CPython's text for a defaultdict name, or a stop where inexact.
+fn (mut t VTranspiler) defaultdict_text(expr Expr, exact bool) ?string {
+	name := if expr is Name { expr.id } else { '' }
+	if !t.defaultdict_vars[name] || t.loop_idents[t.binding_spelling(name)] { return none }
+	value := if exact { t.var_types[name].all_after('map[string]') } else { '' }
+	factory := match value {
+		'int', 'bool' { value }
+		'string' { 'str' }
+		'f64' { 'float' }
+		'[]int', '[]string' { 'list' }
+		else { return t.unsupported_site('defaultdict', 'defaultdict text is not exact', '') }
+	}
+	t.add_using('pyrt')
+	return "pyrt.defaultdict_repr('${factory}', ${t.visit_expr(expr)})"
 }
 
 // visit_subscript emits V code for subscript access (Subscript).
@@ -14523,6 +14546,11 @@ pub fn (mut t VTranspiler) visit_joined_str(node JoinedStr) string {
 				}
 			}
 			FormattedValue {
+				plain := val.format_spec == none && val.conversion != int(`a`)
+				if text := t.defaultdict_text(val.value, plain) {
+					inner += '\${${text}}'
+					continue
+				}
 				if spec := fstring_constant_spec(val) {
 					if spec.len > 0 && spec[spec.len - 1] in [`b`, `o`, `x`, `X`] {
 						inner += '\${${t.visit_radix_format(val.value, spec)}}'
