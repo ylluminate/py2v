@@ -2883,3 +2883,23 @@ fn get_v_annotation(expr Expr) string {
 		else { return '' }
 	}
 }
+
+// string_module_constant is the V literal for a constant of Python's `string` module,
+// given its dotted path.
+fn string_module_constant(path string) ?string {
+	return match path {
+		'string.ascii_lowercase' { "'abcdefghijklmnopqrstuvwxyz'" }
+		'string.ascii_uppercase' { "'ABCDEFGHIJKLMNOPQRSTUVWXYZ'" }
+		'string.ascii_letters' { "'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'" }
+		'string.digits' { "'0123456789'" }
+		'string.punctuation' { '\'!"#\\\$%&\\\'()*+,-./:;<=>?@[\\\\]^_`{|}~\'' }
+		else { none }
+	}
+}
+
+// is_string_module_literal tells whether emitted text is one of those constants.
+fn is_string_module_literal(code string) bool {
+	return ['ascii_lowercase', 'ascii_uppercase', 'ascii_letters', 'digits', 'punctuation'].any(string_module_constant('string.${it}') or {
+		''
+	} == code)
+}

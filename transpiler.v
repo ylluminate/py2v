@@ -5013,6 +5013,17 @@ fn (mut t VTranspiler) visit_assignment(node Assign, package_initializer bool) s
 			t.var_types[(node.targets[0] as Name).id] = cls
 		}
 	}
+	// `d = collections.defaultdict(T)` takes the lowering of the bare form.
+	if node.targets.len == 1 && node.targets[0] is Name && node.value is Call
+		&& t.is_qualified_defaultdict(node.value as Call) && (node.value as Call).args.len == 1
+		&& t.typename_from_annotation((node.value as Call).args[0]) in ['int', 'string', 'f64',
+			'bool'] {
+		call := node.value as Call
+		val_type := t.typename_from_annotation(call.args[0])
+		tname := (node.targets[0] as Name).id
+		t.var_types[tname] = 'map[string]${val_type}'
+		return 'mut ${tname} := map[string]${val_type}{}'
+	}
 	// Track variables assigned from Path(...) constructor so path-property
 	// attributes (.name, .parent, .stem, .suffix) can be translated correctly.
 	if node.targets.len == 1 && node.targets[0] is Name {
@@ -5855,6 +5866,25 @@ fn (mut t VTranspiler) visit_aug_assign_once(node AugAssign, op_type string, tar
 	return '${target} ${op_sym}= ${val}'
 }
 
+// is_qualified_defaultdict tells whether a call is `collections.defaultdict(...)` through
+// the real module, or `defaultdict(...)` imported from it.
+fn (t VTranspiler) is_qualified_defaultdict(call Call) bool {
+	f := call.func
+	if f is Attribute && f.attr == 'defaultdict' && f.value is Name {
+		return t.init_import_aliases[(f.value as Name).id] or { '' } == 'collections'
+	}
+	return false
+}
+
+// is_collections_defaultdict also accepts the bare name imported from `collections`.
+fn (t VTranspiler) is_collections_defaultdict(call Call) bool {
+	f := call.func
+	if f is Name && f.id == 'defaultdict' {
+		return t.init_import_aliases[f.id] or { '' } == 'collections.defaultdict'
+	}
+	return t.is_qualified_defaultdict(call)
+}
+
 // visit_ann_assign emits V code for an AnnAssign statement.
 pub fn (mut t VTranspiler) visit_ann_assign(node AnnAssign) string {
 	was_bound := node.target is Name && t.is_bound_in_scope(node.target.id)
@@ -5901,6 +5931,10 @@ pub fn (mut t VTranspiler) visit_ann_assign(node AnnAssign) string {
 	if val := node.value {
 		if is_wide_container_type(type_str) {
 			return '${kw}${target} ${op} ${t.refuse_wide('unsigned values in containers are unsupported')}'
+		}
+		// An annotated `defaultdict(T)` is the map its annotation declares.
+		if val is Call && type_str.starts_with('map[') && t.is_collections_defaultdict(val as Call) {
+			return '${kw}${target} ${op} ${type_str}{}'
 		}
 		val_str := t.visit_expr_at(val, .scalar_storage, type_str)
 
@@ -9259,6 +9293,11 @@ pub fn (mut t VTranspiler) visit_name(node Name) string {
 	if t.is_bound_in_scope(node.id) && node.id in t.init_import_aliases {
 		return escape_local_ident(node.id)
 	}
+	if node.ctx is Load && node.id !in t.local_idents && node.id !in t.module_idents {
+		if lit := string_module_constant(t.init_import_aliases[node.id] or { '' }) {
+			return lit
+		}
+	}
 	if resolved := t.project_import_name(t.init_python_path(Expr(node))) {
 		return resolved
 	}
@@ -10258,7 +10297,7 @@ pub fn (mut t VTranspiler) visit_compare(node Compare) string {
 		// Check if right side is a string - use .contains() instead of 'in'
 		right_ann := get_expr_annotation(comp)
 		right_type := if right_ann.len > 0 { right_ann } else { t.infer_expr_type(comp) }
-		if right_type == 'string' {
+		if right_type == 'string' || is_string_module_literal(right) {
 			return '${as_receiver(right)}.contains(${left})'
 		}
 		// Parenthesised because V binds `=` more tightly than `in`, so an
@@ -10275,7 +10314,7 @@ pub fn (mut t VTranspiler) visit_compare(node Compare) string {
 		} else {
 			t.infer_expr_type(node.comparators[0])
 		}
-		if right_type == 'string' {
+		if right_type == 'string' || is_string_module_literal(right) {
 			return '!${as_receiver(right)}.contains(${left})'
 		}
 		return '(${cmp_operand(left)} !in ${cmp_operand(right)})'
@@ -12775,6 +12814,15 @@ pub fn (mut t VTranspiler) visit_attribute(node Attribute) string {
 	}
 	attr_path := '${value}.${attr}'
 
+	if node.value is Name && (node.value as Name).id !in t.local_idents
+		&& (node.value as Name).id !in t.module_idents {
+		base := t.init_import_aliases[(node.value as Name).id] or { '' }
+		if base == 'string' {
+			if lit := string_module_constant('string.${attr}') {
+				return lit
+			}
+		}
+	}
 	// Try attribute dispatch
 	result, handled := dispatch_attr(mut t, attr_path)
 	if handled {
