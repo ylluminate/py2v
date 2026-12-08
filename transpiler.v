@@ -142,6 +142,8 @@ mut:
 	i64_names map[string]string
 	// i64_consts are the module constants among them, visible inside every function.
 	i64_consts map[string]string
+	// A single direct wide return is visible from the source of a module function.
+	i64_wide_returns map[string]bool
 	// loop_idents holds the iteration variables currently in scope. V forbids a
 	// nested loop from reusing one, so a collision forces a fresh name.
 	loop_idents           map[string]bool
@@ -528,6 +530,7 @@ pub fn (mut t VTranspiler) visit_module(node Module) string {
 	mut module_defs := map[string][]FunctionDef{}
 	t.module_scalar_defaults = map[string]int{}
 	t.i64_consts = map[string]string{}
+	t.i64_wide_returns = map[string]bool{}
 	for stmt in node.body {
 		if stmt is Assign && stmt.targets.len == 1 && stmt.targets[0] is Name {
 			name := (stmt.targets[0] as Name).id
@@ -538,6 +541,14 @@ pub fn (mut t VTranspiler) visit_module(node Module) string {
 		match stmt {
 			FunctionDef {
 				module_defs[stmt.name] << stmt
+				if stmt.body.len == 1 && stmt.body[0] is Return {
+					ret := stmt.body[0] as Return
+					if value := ret.value {
+						if t.emits_i64(*value) {
+							t.i64_wide_returns[stmt.name] = true
+						}
+					}
+				}
 				// In a project this pass cannot see calls from other files.
 				if !t.emit_pub && bindings[stmt.name] == 1 && bindings['*'] == 0 && stmt.decorator_list.len == 0 {
 					signatures[stmt.name] = stmt
@@ -2601,7 +2612,14 @@ fn fold_native_integer(kind string, a i64, b i64) ?FoldedInteger {
 // is_sys_maxsize matches `sys.maxsize` read through the imported module.
 fn (t &VTranspiler) is_sys_maxsize(expr Expr) bool {
 	return expr is Attribute && expr.attr == 'maxsize' && expr.value is Name
-		&& expr.value.id == 'sys' && t.imported_modules['sys'] && !t.is_bound_in_scope('sys')
+		&& t.imported_modules[expr.value.id] && t.init_import_aliases[expr.value.id] == 'sys'
+		&& !t.is_bound_in_scope(expr.value.id)
+}
+
+// A name imported directly from sys.maxsize retains its Python import identity.
+fn (t &VTranspiler) is_sys_maxsize_name(expr Expr) bool {
+	return expr is Name && expr.ctx is Load
+		&& t.init_import_aliases[expr.id] == 'sys.maxsize' && !t.is_bound_in_scope(expr.id)
 }
 
 // emits_i64 reports whether the V that py2v writes for `expr` has the type `i64`: it
@@ -2610,8 +2628,11 @@ fn (mut t VTranspiler) emits_i64(expr Expr) bool {
 	return match expr {
 		Constant { expr.value is i64 }
 		Attribute { t.is_sys_maxsize(expr) }
-		Name { t.lambda_params[expr.id] == 0 && t.i64_names[expr.id] == 'i64' }
-		Subscript { expr.slice !is Slice && t.i64_kind(*expr.value) == '[]i64' }
+		Name {
+			t.is_sys_maxsize_name(expr)
+				|| (t.lambda_params[expr.id] == 0 && t.i64_names[expr.id] == 'i64')
+		}
+		Subscript { expr.slice !is Slice && t.i64_kind(*expr.value) in ['[]i64', 'map_i64'] }
 		UnaryOp { (expr.op is USub || expr.op is UAdd) && t.emits_i64(*expr.operand) }
 		BinOp {
 			(expr.op is Add || expr.op is Sub || expr.op is Mult || expr.op is Pow
@@ -2619,6 +2640,19 @@ fn (mut t VTranspiler) emits_i64(expr Expr) bool {
 				&& native_integer_type(t.operand_type(*expr.left))
 				&& native_integer_type(t.operand_type(*expr.right))
 				&& (t.uncast_i64(*expr.left) || t.uncast_i64(*expr.right))
+		}
+		else { false }
+	}
+}
+
+// risky_int_expr denotes a native V int that can hold a declared wide value.
+// Such an operand uses checked native-int operations instead of an i64 helper.
+fn (t &VTranspiler) risky_int_expr(expr Expr) bool {
+	return match expr {
+		Name { t.i64_names[expr.id] == 'int_wide' }
+		Call {
+			expr.func is Name && t.i64_wide_returns[expr.func.id]
+				&& !t.is_bound_in_scope(expr.func.id)
 		}
 		else { false }
 	}
@@ -2635,9 +2669,20 @@ fn (mut t VTranspiler) operand_type(expr Expr) string {
 
 // i64_kind is `i64`, `[]i64` or empty: what a declaration from `value` gives a V local.
 fn (mut t VTranspiler) i64_kind(value Expr) string {
-	if value is Name { return t.i64_names[value.id] }
+	if value is Name {
+		return if t.is_sys_maxsize_name(value) { 'i64' } else { t.i64_names[value.id] }
+	}
+	if value is Subscript && value.slice is Slice {
+		return if t.i64_kind(*value.value) == '[]i64' { '[]i64' } else { '' }
+	}
 	if value is List {
 		return if value.elts.len > 0 && t.emits_i64(value.elts[0]) { '[]i64' } else { '' }
+	}
+	if value is Tuple {
+		return if value.elts.len > 0 && t.emits_i64(value.elts[0]) { '[]i64' } else { '' }
+	}
+	if value is Dict {
+		return if value.values.len > 0 && t.emits_i64(value.values[0]) { 'map_i64' } else { '' }
 	}
 	return if t.emits_i64(value) { 'i64' } else { '' }
 }
@@ -2691,6 +2736,12 @@ fn (mut t VTranspiler) native_integer_binary(op string, left Expr, right Expr, a
 			return t.generic_integer(kind, op_to_symbol(op), a, b, loc)
 		}
 		return none
+	}
+	// A native int holding a source-declared wide value needs the native check.
+	if kind in ['add', 'sub', 'mul', 'power', 'left_shift']
+		&& (t.risky_int_expr(left) || t.risky_int_expr(right))
+		&& !(kind == 'power' && is_negative_numeric_literal(right)) {
+		return t.checked_integer(kind, [native_integer_input(lt, a), native_integer_input(rt, b)], loc)
 	}
 	// An i64 operand written as it is would wrap, or not build with the int helpers.
 	if kind in ['add', 'sub', 'mul', 'power', 'left_shift']
@@ -5538,7 +5589,14 @@ fn (mut t VTranspiler) visit_assignment(node Assign, package_initializer bool) s
 			}
 			Name {
 				if !is_redefined {
-					t.i64_names[target.id] = t.i64_kind(*node.value)
+					t.i64_names[target.id] = if t.risky_int_expr(*node.value) {
+						'int_wide'
+					} else {
+						t.i64_kind(*node.value)
+					}
+				} else if t.i64_names[target.id] != 'i64'
+					&& (t.i64_kind(*node.value) == 'i64' || t.risky_int_expr(*node.value)) {
+					t.i64_names[target.id] = 'int_wide'
 				}
 				needs_mut := target.is_mutable || (t.extra_mut_vars[target.id] or { false })
 				kw := if needs_mut && !is_redefined { 'mut ' } else { '' }
@@ -7003,6 +7061,14 @@ pub fn (mut t VTranspiler) visit_for(node For) string {
 				if call.func is Name {
 					fname := (call.func as Name).id
 					if fname == 'enumerate' && target_names.len == 2 && call.args.len > 0 {
+						if elts[1] is Name {
+							value_name := (elts[1] as Name).id
+							t.i64_names[value_name] = if t.i64_kind(call.args[0]) == '[]i64' {
+								'i64'
+							} else {
+								''
+							}
+						}
 						mut iter0 := t.visit_for_iter(call.args[0], saved_renames)
 						if t.is_map_expr(call.args[0]) {
 							iter0 = '${as_receiver(iter0)}.keys()'
@@ -7041,6 +7107,15 @@ pub fn (mut t VTranspiler) visit_for(node For) string {
 						return buf.join('\n')
 					}
 					if fname == 'zip' && target_names.len == 2 && call.args.len == 2 {
+						for i, element in elts {
+							if element is Name {
+								t.i64_names[element.id] = if t.i64_kind(call.args[i]) == '[]i64' {
+									'i64'
+								} else {
+									''
+								}
+							}
+						}
 						if call.keywords.len > 0 && !zip_disables_strict(call.keywords) {
 							refusal := t.unsupported_site('zip_strict',
 								'zip strict mismatch needs Python exception behavior', '')
@@ -9444,6 +9519,9 @@ pub fn (mut t VTranspiler) visit_name(node Name) string {
 	if node.id == '@FILE' {
 		return node.id
 	}
+	if t.is_sys_maxsize_name(Expr(node)) {
+		return 'i64(${native_integer_max})'
+	}
 	// A name bound by `from math import name` is a member of V's math module.
 	// A name bound by `from random import name` is spelled as the module member,
 	// which visit_call maps to V's rand module.
@@ -10377,6 +10455,10 @@ pub fn (mut t VTranspiler) visit_unaryop(node UnaryOp) string {
 		typ := t.infer_expr_type(*node.operand)
 		if t.emits_i64(*node.operand) && literal_signed_integer(*node.operand) == none {
 			helper := t.require_integer_helper('sub_i64')
+			return "${helper}(0, ${operand}, ${t.integer_site(node.loc)}, 'negation')"
+		}
+		if t.risky_int_expr(*node.operand) {
+			helper := t.require_integer_helper('sub')
 			return "${helper}(0, ${operand}, ${t.integer_site(node.loc)}, 'negation')"
 		}
 		if native_integer_type(typ) && typ !in ['int', 'i64'] {
@@ -16002,7 +16084,7 @@ fn (mut t VTranspiler) infer_expr_type(expr Expr) string {
 	if is_bool_expr(expr) {
 		return 'bool'
 	}
-	if t.is_sys_maxsize(expr) {
+	if t.is_sys_maxsize(expr) || t.is_sys_maxsize_name(expr) {
 		return 'int'
 	}
 	match expr {
