@@ -1,17 +1,30 @@
 module main
 
 import datatypes
-import pyrt
 
 fn main_func() {
 	mut d := map[string][]int{}
-	println((pyrt.defaultdict_get_int_list(mut d, 'new').len).str() + ' ' + (d.len).str())
+	println((py2v_defaultdict_map_string_list_int1(mut d, 'new').len).str() + ' ' + (d.len).str())
 	d['a'] << 1
 	d['a'] << 2
-	println((d.len).str() + ' ' + (pyrt.defaultdict_get_int_list(mut d, 'a')).str())
+	println((d.len).str() + ' ' + (py2v_defaultdict_map_string_list_int1(mut d, 'a')).str())
 	mut words := map[string][]string{}
 	words['w'] << 'v'
-	println((pyrt.defaultdict_get_string_list(mut words, 'none').len).str() + ' ' + (words.len).str() + ' ' + (pyrt.defaultdict_get_string_list(mut words, 'w')).str())
+	println((py2v_defaultdict_map_string_list_string1(mut words, 'none').len).str() + ' ' + (words.len).str() + ' ' + (py2v_defaultdict_map_string_list_string1(mut words, 'w')).str())
+}
+
+fn py2v_defaultdict_map_string_list_int1(mut values map[string][]int, key string) []int {
+	if key !in values {
+		values[key] = []int{}
+	}
+	return values[key] or { []int{} }
+}
+
+fn py2v_defaultdict_map_string_list_string1(mut values map[string][]string, key string) []string {
+	if key !in values {
+		values[key] = []string{}
+	}
+	return values[key] or { []string{} }
 }
 
 fn main() {

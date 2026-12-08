@@ -3,9 +3,9 @@ module main
 import datatypes
 
 fn main_func() {
-	mut d := map[string]int{}
+	mut d := py2v_unsupported_defaultdict('`d` is used in `f\"{d!a}\"`')
 	d['é'] += 1
-	println('${py2v_unsupported_defaultdict('defaultdict text is not exact')}')
+	println('${d}')
 }
 
 fn main() {

@@ -4,6 +4,8 @@ def defaultdict(x: int) -> int:
 
 def main() -> None:
     print(defaultdict(2))
+    two = 2
+    print(defaultdict(two))
 
 
 main()

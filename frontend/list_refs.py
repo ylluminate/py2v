@@ -908,7 +908,7 @@ def lower(tree, chosen, runtime_call):
 
     def holds_ref(node):
         # an array or map holding shared lists, which V would print in its own debug form
-        typ = getattr(node, '_ref_vtype', '')
+        typ = '' if getattr(node, '_defaultdict', False) else getattr(node, '_ref_vtype', '')
         return 'pyrt.ListRef[' in typ and not typ.startswith('&pyrt.ListRef[') and id(node) in chosen.nodes
 
     def text(node):

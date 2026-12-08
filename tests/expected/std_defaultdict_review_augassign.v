@@ -1,7 +1,6 @@
 module main
 
 import datatypes
-import pyrt
 import strconv
 
 fn main_func() {
@@ -14,9 +13,30 @@ fn main_func() {
 	a['y'] += 1
 	s['z'] += 'ab'
 	f['w'] += 0.5
-	println((q.len).str() + ' ' + (pyrt.defaultdict_get_int(mut q, 'x')).str())
-	println((a.len).str() + ' ' + (pyrt.defaultdict_get_int(mut a, 'y')).str())
-	println((pyrt.defaultdict_get_string(mut s, 'z')).str() + ' ' + (py2v_float_text1(pyrt.defaultdict_get_float(mut f, 'w'))).str())
+	println((q.len).str() + ' ' + (py2v_defaultdict_map_string_int1(mut q, 'x')).str())
+	println((a.len).str() + ' ' + (py2v_defaultdict_map_string_int1(mut a, 'y')).str())
+	println((py2v_defaultdict_map_string_string1(mut s, 'z')).str() + ' ' + (py2v_float_text1(py2v_defaultdict_map_string_f641(mut f, 'w'))).str())
+}
+
+fn py2v_defaultdict_map_string_int1(mut values map[string]int, key string) int {
+	if key !in values {
+		values[key] = 0
+	}
+	return values[key] or { 0 }
+}
+
+fn py2v_defaultdict_map_string_string1(mut values map[string]string, key string) string {
+	if key !in values {
+		values[key] = ''
+	}
+	return values[key] or { '' }
+}
+
+fn py2v_defaultdict_map_string_f641(mut values map[string]f64, key string) f64 {
+	if key !in values {
+		values[key] = 0.0
+	}
+	return values[key] or { 0.0 }
 }
 
 fn py2v_float_text1[T](value T) string {

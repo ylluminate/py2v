@@ -320,6 +320,7 @@ pub mut:
 	loc           Location
 	v_annotation  ?string
 	is_annotation bool
+	appended      bool // the `d[k]` of `d[k].append(x)`
 }
 
 pub struct Slice {
@@ -588,6 +589,7 @@ pub mut:
 	is_typevar_assign bool
 	literal_values    []string // non-empty when Literal[v1, v2, ...] assignment
 	literal_name      string   // name being bound (e.g. 'Status' in Status = Literal[...])
+	escape            string   // why a `defaultdict` bound here cannot be a V map
 }
 
 pub struct AugAssign {
@@ -605,6 +607,7 @@ pub mut:
 	value      ?&Expr
 	simple     int
 	loc        Location
+	escape     string // as on Assign
 }
 
 pub struct For {

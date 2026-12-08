@@ -84,6 +84,23 @@ sqlite_row_comprehension	needs-sqlite	V cannot link thirdparty/sqlite.	windows
 sqlite_row_unpack	needs-sqlite	V cannot link thirdparty/sqlite.	windows
 sqlite_runtime	needs-sqlite	V cannot link thirdparty/sqlite.	windows
 sqlite_untyped_handles	needs-sqlite	V cannot link thirdparty/sqlite.	windows
+std_defaultdict_escape_argument	does-not-compile	unknown function: py2v_unsupported_defaultdict (`d` passed to a call)
+std_defaultdict_escape_assign	does-not-compile	unknown function: py2v_unsupported_defaultdict (`d` assigned to another name)
+std_defaultdict_escape_dict	does-not-compile	unknown function: py2v_unsupported_defaultdict (`d` in a dict display)
+std_defaultdict_escape_factory	does-not-compile	unknown function: py2v_unsupported_defaultdict (list factory with no declared element type)
+std_defaultdict_escape_format	does-not-compile	unknown function: py2v_unsupported_defaultdict (`d` passed to str.format)
+std_defaultdict_escape_global	does-not-compile	undefined ident: `d`, after py2v_unsupported_defaultdict (`d` declared global)
+std_defaultdict_escape_item	does-not-compile	unknown function: py2v_unsupported_defaultdict (list item borrowed, popped or sliced; comprehension with several loops)
+std_defaultdict_escape_lambda	does-not-compile	unknown function: py2v_unsupported_defaultdict (`d` captured by a lambda)
+std_defaultdict_escape_list	does-not-compile	unknown function: py2v_unsupported_defaultdict (`d` in a list display)
+std_defaultdict_escape_nested	does-not-compile	unknown function: py2v_unsupported_defaultdict (`d` captured by a nested function)
+std_defaultdict_escape_nonlocal	does-not-compile	unknown function: py2v_unsupported_defaultdict (`d` declared nonlocal)
+std_defaultdict_escape_order	does-not-compile	unknown function: py2v_unsupported_defaultdict (the map read again while an update or print still uses it)
+std_defaultdict_escape_peek	does-not-compile	unknown function: py2v_unsupported_defaultdict (`d` passed to a function that reads a missing key)
+std_defaultdict_escape_percent	does-not-compile	unknown function: py2v_unsupported_defaultdict (`d` formatted with %)
+std_defaultdict_escape_return	does-not-compile	unknown function: py2v_unsupported_defaultdict (`d` returned)
+std_defaultdict_escape_set	does-not-compile	unknown function: py2v_unsupported_defaultdict (`d` in a set display)
+std_defaultdict_escape_tuple	does-not-compile	unknown function: py2v_unsupported_defaultdict (`d` in a tuple display)
 std_defaultdict_review_refuse_lambda	does-not-compile	unknown function: py2v_unsupported_defaultdict
 std_defaultdict_review_refuse_seed	does-not-compile	unknown function: py2v_unsupported_defaultdict
 std_defaultdict_review_refuse_text	does-not-compile	unknown function: py2v_unsupported_defaultdict

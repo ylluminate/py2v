@@ -1,13 +1,12 @@
 module main
 
 import datatypes
-import pyrt
 
 fn main_func() {
 	mut q := map[string]string{}
 	mut a := map[string]string{}
-	x := pyrt.defaultdict_get_string(mut q, 'new')
-	y := pyrt.defaultdict_get_string(mut a, 'new')
+	x := py2v_defaultdict_map_string_string1(mut q, 'new')
+	y := py2v_defaultdict_map_string_string1(mut a, 'new')
 	println('${q.len} ${a.len}')
 	println((if x == '' { 'True' } else { 'False' }).str() + ' ' + (if y == '' {
 		'True'
@@ -19,6 +18,13 @@ fn main_func() {
 	} else {
 		'False'
 	}).str())
+}
+
+fn py2v_defaultdict_map_string_string1(mut values map[string]string, key string) string {
+	if key !in values {
+		values[key] = ''
+	}
+	return values[key] or { '' }
 }
 
 fn main() {
