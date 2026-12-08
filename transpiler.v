@@ -138,6 +138,10 @@ mut:
 	// imported_modules records local names bound by module imports, so that
 	// `name.attr(...)` is not mistaken for a method call on a value.
 	imported_modules map[string]bool
+	// i64_names records the locals py2v declared with the V type `i64` or `[]i64`.
+	i64_names map[string]string
+	// i64_consts are the module constants among them, visible inside every function.
+	i64_consts map[string]string
 	// loop_idents holds the iteration variables currently in scope. V forbids a
 	// nested loop from reusing one, so a collision forces a fresh name.
 	loop_idents           map[string]bool
@@ -523,7 +527,14 @@ pub fn (mut t VTranspiler) visit_module(node Module) string {
 	mut signatures := map[string]FunctionDef{}
 	mut module_defs := map[string][]FunctionDef{}
 	t.module_scalar_defaults = map[string]int{}
+	t.i64_consts = map[string]string{}
 	for stmt in node.body {
+		if stmt is Assign && stmt.targets.len == 1 && stmt.targets[0] is Name {
+			name := (stmt.targets[0] as Name).id
+			if name in node.module_consts {
+				t.i64_consts[name] = t.i64_kind(*stmt.value)
+			}
+		}
 		match stmt {
 			FunctionDef {
 				module_defs[stmt.name] << stmt
@@ -1110,6 +1121,9 @@ fn (mut t VTranspiler) require_integer_helper(kind string) string {
 	if kind in ['power', 'sum'] {
 		t.runtime_helper(if kind == 'power' { 'integer_mul' } else { 'integer_add' })
 	}
+	if kind == 'power_i64' {
+		t.runtime_helper('integer_mul_i64')
+	}
 	if kind == 'inferred_sum' {
 		t.require_integer_helper('sum')
 		t.add_using('math')
@@ -1127,8 +1141,9 @@ fn (mut t VTranspiler) require_integer_helper(kind string) string {
 
 fn integer_operation_suffix(kind string) string {
 	return match kind {
-		'add' { ", 'addition'" }
-		'mul' { ", 'multiplication'" }
+		'add', 'add_i64' { ", 'addition'" }
+		'sub', 'sub_i64' { ", 'subtraction'" }
+		'mul', 'mul_i64' { ", 'multiplication'" }
 		else { '' }
 	}
 }
@@ -1168,6 +1183,13 @@ fn (mut t VTranspiler) generic_integer_declaration(kind string, name string) str
 
 // integer_helper_declaration emits the checked or exact native integer operations.
 fn (mut t VTranspiler) integer_helper_declaration(kind string, name string) string {
+	// The i64 helpers are the int ones at that width, so V refuses a float or bool operand.
+	if kind.ends_with('_i64') {
+		mut code := t.integer_helper_declaration(kind.all_before_last('_i64'), name)
+		code = code.replace(' int', ' i64').replace('int(', 'i64(')
+		return code.replace(t.runtime_helper_name('integer_mul') + '(',
+			t.runtime_helper_name('integer_mul_i64') + '(')
+	}
 	if kind.starts_with('integer_generic_') {
 		return t.generic_integer_declaration(kind.trim_string_left('integer_generic_'), name)
 	}
@@ -1271,9 +1293,11 @@ fn (mut t VTranspiler) integer_helper_declaration(kind string, name string) stri
 	exit(1)
 }"
 		}
-		'integer_add', 'integer_mul' {
+		'integer_add', 'integer_sub', 'integer_mul' {
 			op, check := if kind == 'integer_add' {
 				'+', '(b > 0 && a > max - b) || (b < 0 && a < min - b)'
+			} else if kind == 'integer_sub' {
+				'-', '(b > 0 && a < min + b) || (b < 0 && a > max + b)'
 			} else {
 				'*', '(a > 0 && ((b > 0 && a > max / b) || b < min / a)) || (a < 0 && ((b > 0 && a < min / b) || (b < 0 && a < max / b)))'
 			}
@@ -2574,6 +2598,50 @@ fn fold_native_integer(kind string, a i64, b i64) ?FoldedInteger {
 	return FoldedInteger{ value: value }
 }
 
+// is_sys_maxsize matches `sys.maxsize` read through the imported module.
+fn (t &VTranspiler) is_sys_maxsize(expr Expr) bool {
+	return expr is Attribute && expr.attr == 'maxsize' && expr.value is Name
+		&& expr.value.id == 'sys' && t.imported_modules['sys'] && !t.is_bound_in_scope('sys')
+}
+
+// emits_i64 reports whether the V that py2v writes for `expr` has the type `i64`: it
+// starts at a wide literal or `sys.maxsize` and follows names and arithmetic.
+fn (mut t VTranspiler) emits_i64(expr Expr) bool {
+	return match expr {
+		Constant { expr.value is i64 }
+		Attribute { t.is_sys_maxsize(expr) }
+		Name { t.lambda_params[expr.id] == 0 && t.i64_names[expr.id] == 'i64' }
+		Subscript { expr.slice !is Slice && t.i64_kind(*expr.value) == '[]i64' }
+		UnaryOp { (expr.op is USub || expr.op is UAdd) && t.emits_i64(*expr.operand) }
+		BinOp {
+			(expr.op is Add || expr.op is Sub || expr.op is Mult || expr.op is Pow
+				|| expr.op is LShift) && literal_signed_integer(Expr(expr)) == none
+				&& native_integer_type(t.operand_type(*expr.left))
+				&& native_integer_type(t.operand_type(*expr.right))
+				&& (t.uncast_i64(*expr.left) || t.uncast_i64(*expr.right))
+		}
+		else { false }
+	}
+}
+
+// uncast_i64 reports an i64 operand that py2v types `int`, so writes without `int(...)`.
+fn (mut t VTranspiler) uncast_i64(expr Expr) bool {
+	return t.emits_i64(expr) && t.operand_type(expr) == 'int'
+}
+
+fn (mut t VTranspiler) operand_type(expr Expr) string {
+	return t.division_operand_type(expr, t.infer_expr_type(expr))
+}
+
+// i64_kind is `i64`, `[]i64` or empty: what a declaration from `value` gives a V local.
+fn (mut t VTranspiler) i64_kind(value Expr) string {
+	if value is Name { return t.i64_names[value.id] }
+	if value is List {
+		return if value.elts.len > 0 && t.emits_i64(value.elts[0]) { '[]i64' } else { '' }
+	}
+	return if t.emits_i64(value) { 'i64' } else { '' }
+}
+
 // native_integer_binary is the common path for native binary and augmented operations.
 fn integer_operation_kind(op string) string {
 	return match op {
@@ -2624,6 +2692,14 @@ fn (mut t VTranspiler) native_integer_binary(op string, left Expr, right Expr, a
 		}
 		return none
 	}
+	// An i64 operand written as it is would wrap, or not build with the int helpers.
+	if kind in ['add', 'sub', 'mul', 'power', 'left_shift']
+		&& (t.uncast_i64(left) || t.uncast_i64(right))
+		&& !(kind == 'power' && is_negative_numeric_literal(right)) {
+		x := if lt == 'bool' { 'int(${a})' } else { a }
+		y := if rt == 'bool' { 'int(${b})' } else { b }
+		return t.checked_integer('${kind}_i64', [x, y], loc)
+	}
 	lhs := native_integer_input(lt, a)
 	rhs := native_integer_input(rt, b)
 	l := t.native_integer_bounds(left)
@@ -2643,7 +2719,9 @@ fn (mut t VTranspiler) native_integer_binary(op string, left Expr, right Expr, a
 		t.add_using('math')
 		return 'math.pow(f64(${lhs}), f64(${rhs}))'
 	}
-	if !growth && kind in ['add', 'sub', 'mul', 'left_shift'] {
+	// An i64 operand cast to int gives an int result, which still needs its check.
+	declared := kind in ['add', 'sub'] && (t.emits_i64(left) || t.emits_i64(right))
+	if !growth && !declared && kind in ['add', 'sub', 'mul', 'left_shift'] {
 		if lt != 'bool' && rt != 'bool' {
 			if augmented { return none }
 			symbol := op_to_symbol(op)
@@ -2651,7 +2729,7 @@ fn (mut t VTranspiler) native_integer_binary(op string, left Expr, right Expr, a
 			return '${paren_left(lhs, prec)} ${symbol} ${paren_right(rhs, prec)}'
 		}
 	}
-	if !growth && kind !in ['floor_div', 'mod']
+	if !growth && !declared && kind !in ['floor_div', 'mod']
 		&& (kind != 'right_shift' || (r.low >= 0 && r.high < 63)) {
 		symbol := op_to_symbol(op)
 		prec := v_prec(symbol)
@@ -3686,6 +3764,9 @@ pub fn (mut t VTranspiler) visit_function_def(node FunctionDef) string {
 		for name, typ in saved_condition_types { func_var_types[name] = typ }
 	}
 	t.var_types = func_var_types.clone()
+	saved_i64_names := t.i64_names.clone()
+	t.i64_names = t.i64_consts.clone()
+	defer { t.i64_names = saved_i64_names.clone() }
 	// A parameter or local of an enclosing function is not in scope here.
 	saved_scope_idents := t.scope_idents
 	t.scope_idents = map[string]string{}
@@ -3901,6 +3982,7 @@ pub fn (mut t VTranspiler) visit_function_def(node FunctionDef) string {
 			&& typename[0] <= `Z`) {
 			t.var_types[arg.arg] = typename
 		}
+		t.i64_names[arg.arg] = if typename == 'i64' { 'i64' } else { '' }
 		param_idx++
 	}
 
@@ -5341,6 +5423,14 @@ fn (mut t VTranspiler) visit_assignment(node Assign, package_initializer bool) s
 
 						// Only use `=` when every target is `_`; mixed targets like `_, a := 1, 2`
 						// must declare the fresh binding with `:=`.
+						if !is_redefined && !any_redefined && node.value is Tuple {
+							kinds := (node.value as Tuple).elts.map(t.i64_kind(it))
+							for i, st in elts {
+								if st is Name && i < kinds.len {
+									t.i64_names[st.id] = kinds[i]
+								}
+							}
+						}
 						all_discard := elts.len > 0 && elts.all(fn (e Expr) bool {
 							if e is Name {
 								return (e as Name).id == '_'
@@ -5447,6 +5537,9 @@ fn (mut t VTranspiler) visit_assignment(node Assign, package_initializer bool) s
 				assigns << '${t.visit_expr(target)} = ${value_str}'
 			}
 			Name {
+				if !is_redefined {
+					t.i64_names[target.id] = t.i64_kind(*node.value)
+				}
 				needs_mut := target.is_mutable || (t.extra_mut_vars[target.id] or { false })
 				kw := if needs_mut && !is_redefined { 'mut ' } else { '' }
 				op := if is_redefined { '=' } else { ':=' }
@@ -6035,6 +6128,9 @@ pub fn (mut t VTranspiler) visit_ann_assign(node AnnAssign) string {
 			return '${kw}${target} ${op} ${t.refuse_wide('unsigned values in containers are unsupported')}'
 		}
 		val_str := t.visit_expr_at(val, .scalar_storage, type_str)
+		if node.target is Name && op == ':=' {
+			t.i64_names[node.target.id] = t.i64_kind(val)
+		}
 
 		// Special handling for list initialization
 		if val is List {
@@ -7127,6 +7223,7 @@ pub fn (mut t VTranspiler) visit_for(node For) string {
 		target_name := (node.target as Name).id
 		// Infer element type from the iterator
 		elem_type := t.infer_iter_elem_type(node.iter)
+		t.i64_names[target_name] = if t.i64_kind(node.iter) == '[]i64' { 'i64' } else { '' }
 		if node.iter is Name && t.loop_state.boxed_vararg_vars[node.iter.id]
 			&& target_name !in writebacks {
 			t.var_types[target_name] = 'Any'
@@ -10278,6 +10375,10 @@ pub fn (mut t VTranspiler) visit_unaryop(node UnaryOp) string {
 	operand := t.visit_expr(node.operand)
 	if node.op is USub {
 		typ := t.infer_expr_type(*node.operand)
+		if t.emits_i64(*node.operand) && literal_signed_integer(*node.operand) == none {
+			helper := t.require_integer_helper('sub_i64')
+			return "${helper}(0, ${operand}, ${t.integer_site(node.loc)}, 'negation')"
+		}
 		if native_integer_type(typ) && typ !in ['int', 'i64'] {
 			return '-int(${operand})'
 		}
@@ -12864,6 +12965,9 @@ pub fn (mut t VTranspiler) visit_attribute(node Attribute) string {
 	if node.bound_append != '' {
 		return 'py2v_unsupported_bound_append_${node.bound_append}(${t.visit_expr(node.value)})'
 	}
+	if t.is_sys_maxsize(Expr(node)) {
+		return 'i64(${native_integer_max})'
+	}
 	if node.api != '' {
 		match node.api {
 			'__py2v__.enum_constant' {
@@ -13846,6 +13950,13 @@ pub fn (mut t VTranspiler) visit_generator_exp(node GeneratorExp) string {
 fn (mut t VTranspiler) visit_generator_exp_impl(elt Expr, generators []Comprehension, count bool) string {
 	if generators.len == 0 {
 		return '[]'
+	}
+	saved_i64_names := t.i64_names.clone()
+	defer { t.i64_names = saved_i64_names.clone() }
+	for gen in generators {
+		if gen.target is Name {
+			t.i64_names[gen.target.id] = if t.i64_kind(gen.iter) == '[]i64' { 'i64' } else { '' }
+		}
 	}
 	if code := t.visit_map_items_comprehension(generators, elt, none) {
 		return code
@@ -15890,6 +16001,9 @@ fn (mut t VTranspiler) infer_expr_type(expr Expr) string {
 	}
 	if is_bool_expr(expr) {
 		return 'bool'
+	}
+	if t.is_sys_maxsize(expr) {
+		return 'int'
 	}
 	match expr {
 		Constant {

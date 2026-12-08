@@ -37,7 +37,7 @@ fn add3(x int, y int) Any {
 }
 
 fn add4(x i64, y i64) Any {
-	return int(x) + int(y)
+	return py2v_integer_add1(int(x), int(y), 'infer_ops.py:45', 'addition')
 }
 
 fn add5(x u8, y u8) Any {
@@ -99,6 +99,14 @@ fn py2v_true_div1(a f64, b f64) f64 {
 		panic('division by zero')
 	}
 	return a / b
+}
+
+@[inline]
+fn py2v_integer_add1(a int, b int, site string, operation string) int {
+	max := int(9223372036854775807)
+	min := -max - 1
+	if (b > 0 && a > max - b) || (b < 0 && a < min - b) { py2v_integer_overflow1(site, operation) }
+	return a + b
 }
 
 fn main() {
