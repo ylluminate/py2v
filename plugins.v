@@ -53,6 +53,7 @@ fn visit_range(mut t VTranspiler, node Call, args []string) (string, bool) {
 
 // Handle print() call
 fn visit_print(mut t VTranspiler, node Call, args []string) (string, bool) {
+	for arg in node.args { t.follow(arg) }
 	// `sep` and `end` are honored when they are string constants: each is kept as the V
 	// literal of its text. Any other value (and `file`, `flush`) leaves the defaults.
 	mut sep := "' '"
@@ -2204,6 +2205,7 @@ fn dispatch_builtin_impl(mut t VTranspiler, fname string, node Call, args []stri
 				t.add_using('pyrt')
 				return DispatchResult{'pyrt.length(${args[0]})', true, ''}
 			}
+			for arg in node.args { t.follow(arg) }
 			code, handled := visit_len(args)
 			return DispatchResult{code, handled, ''}
 		}

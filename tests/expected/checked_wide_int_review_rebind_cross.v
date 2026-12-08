@@ -8,8 +8,8 @@ fn py2v_integer_overflow1(site string, operation string) {
 }
 
 @[inline]
-fn py2v_integer_add1(a int, b int, site string, operation string) int {
-	max := int(9223372036854775807)
+fn py2v_integer_add_i641(a i64, b i64, site string, operation string) i64 {
+	max := i64(9223372036854775807)
 	min := -max - 1
 	if (b > 0 && a > max - b) || (b < 0 && a < min - b) { py2v_integer_overflow1(site, operation) }
 	return a + b
@@ -18,5 +18,5 @@ fn py2v_integer_add1(a int, b int, site string, operation string) int {
 fn main() {
 	mut n := 1
 	n = i64(9223372036854775807)
-	println(py2v_integer_add1(n, 1, 'checked_wide_int_review_rebind_cross.py:3', 'addition'))
+	println(py2v_integer_add_i641(n, 1, 'checked_wide_int_review_rebind_cross.py:3', 'addition'))
 }

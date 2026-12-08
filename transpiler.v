@@ -140,10 +140,15 @@ mut:
 	imported_modules map[string]bool
 	// i64_names records the locals py2v declared with the V type `i64` or `[]i64`.
 	i64_names map[string]string
-	// i64_consts are the module constants among them, visible inside every function.
+	// i64_consts are the module constants among them, visible inside every function, and as
+	// `fn` the functions that return a wide value.
 	i64_consts map[string]string
-	// A single direct wide return is visible from the source of a module function.
-	i64_wide_returns map[string]bool
+	// wide_sites are the `sys.maxsize` reads and i64 products that did not build before, and
+	// wide_taken maps each one, and each read of an i64 name, that a checked form took to its
+	// line. wide_lost is set once such a read was not taken: unchecked arithmetic may see it.
+	wide_sites map[string]bool
+	wide_taken map[string]int
+	wide_lost  bool
 	// loop_idents holds the iteration variables currently in scope. V forbids a
 	// nested loop from reusing one, so a collision forces a fresh name.
 	loop_idents           map[string]bool
@@ -529,8 +534,7 @@ pub fn (mut t VTranspiler) visit_module(node Module) string {
 	mut signatures := map[string]FunctionDef{}
 	mut module_defs := map[string][]FunctionDef{}
 	t.module_scalar_defaults = map[string]int{}
-	t.i64_consts = map[string]string{}
-	t.i64_wide_returns = map[string]bool{}
+	t.i64_names = map[string]string{}
 	// Visiting a `sys` import registers it. This pass runs before that, so it registers
 	// the import itself, in the same order, and puts the tables back when it is done.
 	visited_modules := t.imported_modules.clone()
@@ -539,20 +543,12 @@ pub fn (mut t VTranspiler) visit_module(node Module) string {
 		if stmt is Assign && stmt.targets.len == 1 && stmt.targets[0] is Name {
 			name := (stmt.targets[0] as Name).id
 			if name in node.module_consts {
-				t.i64_consts[name] = t.i64_kind(*stmt.value)
+				t.i64_names[name] = t.i64_kind(*stmt.value)
 			}
 		}
 		match stmt {
 			FunctionDef {
 				module_defs[stmt.name] << stmt
-				if stmt.body.len == 1 && stmt.body[0] is Return {
-					ret := stmt.body[0] as Return
-					if value := ret.value {
-						if t.emits_i64(*value) {
-							t.i64_wide_returns[stmt.name] = true
-						}
-					}
-				}
 				// In a project this pass cannot see calls from other files.
 				if !t.emit_pub && bindings[stmt.name] == 1 && bindings['*'] == 0 && stmt.decorator_list.len == 0 {
 					signatures[stmt.name] = stmt
@@ -593,8 +589,19 @@ pub fn (mut t VTranspiler) visit_module(node Module) string {
 			else {}
 		}
 	}
+	// A function that returns the call of a later one is found on the next round.
+	for known := -1; known != t.i64_names.len; {
+		known = t.i64_names.len
+		for stmt in node.body {
+			if stmt is FunctionDef && stmt.body.len == 1 && stmt.body[0] is Return {
+				value := (stmt.body[0] as Return).value or { continue }
+				if t.emits_i64(*value) { t.bind_i64(stmt.name, 'fn', *value) }
+			}
+		}
+	}
 	t.imported_modules = visited_modules.clone()
 	t.init_import_aliases = visited_aliases.clone()
+	t.i64_consts = t.i64_names.clone()
 	t.call_signatures = signatures
 	t.module_safe_signatures = signatures.clone()
 	t.module_functions = map[string]bool{}
@@ -1122,6 +1129,13 @@ pub fn (mut t VTranspiler) visit_module(node Module) string {
 		parts << main_str
 	}
 
+	// A module with such a site did not build before. It builds now only if no module can
+	// import from it and a checked form took every site and every read of a name holding one.
+	t.lose_untaken(node.body, 0, max_int)
+	lost := t.emit_pub || t.wide_lost || t.wide_sites.keys().any(it !in t.wide_taken)
+	if t.wide_sites.len > 0 && lost {
+		t.refuse_wide('an i64 value leaves checked arithmetic')
+	}
 	return t.keep_unsupported_checks(parts.join('\n\n')) + '\n'
 }
 
@@ -2655,25 +2669,19 @@ fn (mut t VTranspiler) emits_i64(expr Expr) bool {
 		}
 		Subscript { expr.slice !is Slice && t.i64_kind(*expr.value) in ['[]i64', 'map_i64'] }
 		UnaryOp { (expr.op is USub || expr.op is UAdd) && t.emits_i64(*expr.operand) }
+		IfExp { t.emits_i64(*expr.body) || t.emits_i64(*expr.orelse) }
+		Call {
+			want := if expr.args.len == 1 { '[]i64' } else { 'i64' }
+			expr.func is Name && expr.keywords.len == 0 && (t.i64_names[expr.func.id] == 'fn'
+				|| (expr.func.id in ['min', 'max'] && expr.func.id !in t.module_functions
+					&& !t.is_bound_in_scope(expr.func.id) && expr.args.any(t.i64_kind(it) == want)))
+		}
 		BinOp {
 			(expr.op is Add || expr.op is Sub || expr.op is Mult || expr.op is Pow
 				|| expr.op is LShift) && literal_signed_integer(Expr(expr)) == none
 				&& native_integer_type(t.operand_type(*expr.left))
 				&& native_integer_type(t.operand_type(*expr.right))
-				&& (t.uncast_i64(*expr.left) || t.uncast_i64(*expr.right))
-		}
-		else { false }
-	}
-}
-
-// risky_int_expr denotes a native V int that can hold a declared wide value.
-// Such an operand uses checked native-int operations instead of an i64 helper.
-fn (t &VTranspiler) risky_int_expr(expr Expr) bool {
-	return match expr {
-		Name { t.i64_names[expr.id] == 'int_wide' }
-		Call {
-			expr.func is Name && t.i64_wide_returns[expr.func.id]
-				&& !t.is_bound_in_scope(expr.func.id)
+				&& (t.emits_i64(*expr.left) || t.emits_i64(*expr.right))
 		}
 		else { false }
 	}
@@ -2696,6 +2704,10 @@ fn (mut t VTranspiler) i64_kind(value Expr) string {
 	if value is Subscript && value.slice is Slice {
 		return if t.i64_kind(*value.value) == '[]i64' { '[]i64' } else { '' }
 	}
+	if value is BinOp && value.op is Mult {
+		items := if *value.right is List { *value.right } else { *value.left }
+		if items is List { return t.i64_kind(items) }
+	}
 	if value is List {
 		return if value.elts.len > 0 && t.emits_i64(value.elts[0]) { '[]i64' } else { '' }
 	}
@@ -2706,6 +2718,62 @@ fn (mut t VTranspiler) i64_kind(value Expr) string {
 		return if value.values.len > 0 && t.emits_i64(value.values[0]) { 'map_i64' } else { '' }
 	}
 	return if t.emits_i64(value) { 'i64' } else { '' }
+}
+
+// follow takes the reads of a wide value in `expr` for a form that checks or ends it. Text
+// does not end it, `int()` reads it back: an f-string is followed only from such a form.
+fn (mut t VTranspiler) follow(expr Expr) {
+	if t.i64_kind(expr) == '' && expr !is JoinedStr && expr !is FormattedValue { return }
+	if expr is Name && expr.ctx is Load {
+		t.wide_taken['${expr.id}@${expr.loc}'] = expr.loc.lineno
+	} else if expr is Attribute {
+		t.wide_taken['@${expr.loc}'] = expr.loc.lineno
+	}
+	parts := match expr {
+		UnaryOp { [*expr.operand] }
+		BinOp {
+			t.wide_taken['@${expr.loc}'] = expr.loc.lineno
+			[*expr.left, *expr.right]
+		}
+		Subscript { [*expr.value] }
+		IfExp { [*expr.body, *expr.orelse] }
+		List { expr.elts }
+		Tuple { expr.elts }
+		Dict { expr.values }
+		JoinedStr { expr.values }
+		FormattedValue { [*expr.value] }
+		Call {
+			if t.i64_kind(*expr.func) == 'fn' { [*expr.func] } else { expr.args }
+		}
+		else { []Expr{} }
+	}
+	for part in parts { t.follow(part) }
+}
+
+// bind_i64 gives `name` the i64 kind of the value bound to it and follows that value. A
+// name that had another kind is lost: nothing accounts for its earlier reads.
+fn (mut t VTranspiler) bind_i64(name string, kind string, value Expr) {
+	t.wide_lost = t.wide_lost || t.i64_names[name] !in ['', kind]
+	t.i64_names[name] = kind
+	if kind != '' { t.follow(value) }
+}
+
+// bind_each gives a loop target the kind of the elements of `iter`.
+fn (mut t VTranspiler) bind_each(name string, iter Expr) {
+	t.bind_i64(name, if t.i64_kind(iter) == '[]i64' { 'i64' } else { '' }, iter)
+}
+
+// lose_untaken sets wide_lost unless a checked form took each read of an i64 name in `body`.
+fn (mut t VTranspiler) lose_untaken(body []Stmt, first int, last int) {
+	mut loads := map[string]int{}
+	loads[':load:'] = 1
+	mut calls := []BindingCall{}
+	count_call_bindings(body, mut loads, mut calls, false)
+	for name, kind in t.i64_names {
+		taken := t.wide_taken.keys().count(it.starts_with('${name}@') && t.wide_taken[it] >= first
+			&& t.wide_taken[it] <= last)
+		t.wide_lost = t.wide_lost || (kind != '' && taken != loads[':load:${name}'])
+	}
 }
 
 // native_integer_binary is the common path for native binary and augmented operations.
@@ -2758,18 +2826,13 @@ fn (mut t VTranspiler) native_integer_binary(op string, left Expr, right Expr, a
 		}
 		return none
 	}
-	// A native int holding a source-declared wide value needs the native check.
-	if kind in ['add', 'sub', 'mul', 'power', 'left_shift']
-		&& (t.risky_int_expr(left) || t.risky_int_expr(right))
-		&& !(kind == 'power' && is_negative_numeric_literal(right)) {
-		return t.checked_integer(kind, [native_integer_input(lt, a), native_integer_input(rt, b)], loc)
-	}
-	// An i64 operand written as it is would wrap, or not build with the int helpers.
+	// An i64 operand as written would wrap, or not build where the result grows: then a site.
 	if kind in ['add', 'sub', 'mul', 'power', 'left_shift']
 		&& (t.uncast_i64(left) || t.uncast_i64(right))
 		&& !(kind == 'power' && is_negative_numeric_literal(right)) {
 		x := if lt == 'bool' { 'int(${a})' } else { a }
 		y := if rt == 'bool' { 'int(${b})' } else { b }
+		if growth { t.wide_sites['@${loc}'] = true }
 		return t.checked_integer('${kind}_i64', [x, y], loc)
 	}
 	lhs := native_integer_input(lt, a)
@@ -2792,7 +2855,7 @@ fn (mut t VTranspiler) native_integer_binary(op string, left Expr, right Expr, a
 		return 'math.pow(f64(${lhs}), f64(${rhs}))'
 	}
 	// An i64 operand cast to int gives an int result, which still needs its check.
-	declared := kind in ['add', 'sub'] && (t.emits_i64(left) || t.emits_i64(right))
+	declared := kind !in ['floor_div', 'mod', 'right_shift'] && (t.emits_i64(left) || t.emits_i64(right))
 	if !growth && !declared && kind in ['add', 'sub', 'mul', 'left_shift'] {
 		if lt != 'bool' && rt != 'bool' {
 			if augmented { return none }
@@ -3064,6 +3127,9 @@ pub fn (mut t VTranspiler) visit_return(node Return) string {
 		return 'py2v_unsupported_return_from_finally()'
 	}
 	if val := node.value {
+		// A wide value a module function returns is followed into the calls written after it.
+		// A method or a closure has the mark `!`: such a return there is lost.
+		if t.i64_kind(val) == 'i64' { t.bind_i64(':return', 'fn', val) }
 		if t.current_return_type == '[]Py2vNumber' && val is List {
 			return 'return ${t.numeric_choice_list(val)}'
 		}
@@ -3444,6 +3510,8 @@ fn (mut t VTranspiler) visit_closure_from_funcdef(node FunctionDef, nl_names []s
 	saved_error_guard := t.active_error_guard
 	saved_init_aliases := t.init_import_aliases.clone()
 	saved_init_captures := t.init_capture_locals.clone()
+	t.i64_names[':return'] += '!'
+	defer { t.i64_names[':return'] = t.i64_names[':return'].all_before_last('!') }
 	defer {
 		t.var_types = saved_types
 		t.local_idents = saved_locals
@@ -3838,7 +3906,13 @@ pub fn (mut t VTranspiler) visit_function_def(node FunctionDef) string {
 	t.var_types = func_var_types.clone()
 	saved_i64_names := t.i64_names.clone()
 	t.i64_names = t.i64_consts.clone()
-	defer { t.i64_names = saved_i64_names.clone() }
+	if t.current_class_name != '' { t.i64_names[':return'] = '!' }
+	defer {
+		t.lose_untaken(node.body, node.loc.lineno, node.loc.end_lineno)
+		returned := t.i64_names[':return']
+		t.i64_names = saved_i64_names.clone()
+		if returned == 'fn' { t.i64_names[node.name], t.i64_consts[node.name] = 'fn', 'fn' }
+	}
 	// A parameter or local of an enclosing function is not in scope here.
 	saved_scope_idents := t.scope_idents
 	t.scope_idents = map[string]string{}
@@ -5496,10 +5570,10 @@ fn (mut t VTranspiler) visit_assignment(node Assign, package_initializer bool) s
 						// Only use `=` when every target is `_`; mixed targets like `_, a := 1, 2`
 						// must declare the fresh binding with `:=`.
 						if !is_redefined && !any_redefined && node.value is Tuple {
-							kinds := (node.value as Tuple).elts.map(t.i64_kind(it))
+							values := (node.value as Tuple).elts
 							for i, st in elts {
-								if st is Name && i < kinds.len {
-									t.i64_names[st.id] = kinds[i]
+								if st is Name && i < values.len {
+									t.bind_i64(st.id, t.i64_kind(values[i]), values[i])
 								}
 							}
 						}
@@ -5606,19 +5680,17 @@ fn (mut t VTranspiler) visit_assignment(node Assign, package_initializer bool) s
 				}
 			}
 			Subscript, Attribute {
+				if t.i64_kind(target) == 'i64' {
+					t.follow(target)
+					t.follow(*node.value)
+				}
 				assigns << '${t.visit_expr(target)} = ${value_str}'
 			}
 			Name {
-				if !is_redefined {
-					t.i64_names[target.id] = if t.risky_int_expr(*node.value) {
-						'int_wide'
-					} else {
-						t.i64_kind(*node.value)
-					}
-				} else if t.i64_names[target.id] != 'i64'
-					&& (t.i64_kind(*node.value) == 'i64' || t.risky_int_expr(*node.value)) {
-					t.i64_names[target.id] = 'int_wide'
-				}
+				// A rebound name keeps its kind. One that had none takes its value's from here.
+				old := t.i64_names[target.id]
+				kind := if is_redefined && old != '' { old } else { t.i64_kind(*node.value) }
+				t.bind_i64(target.id, kind, *node.value)
 				needs_mut := target.is_mutable || (t.extra_mut_vars[target.id] or { false })
 				kw := if needs_mut && !is_redefined { 'mut ' } else { '' }
 				op := if is_redefined { '=' } else { ':=' }
@@ -5818,6 +5890,11 @@ pub fn (mut t VTranspiler) visit_aug_assign(node AugAssign) string {
 		return t.refuse_wide('augmented assignment of an unsigned word is unsupported')
 	}
 	op_type := get_op_type(node.op)
+	if op_type in ['Add', 'Sub', 'Mult', 'Pow', 'LShift'] && t.i64_kind(*node.target) == 'i64' {
+		t.wide_taken['@${node.loc}'] = node.loc.lineno
+		t.follow(*node.target)
+		t.follow(node.value)
+	}
 	if t.proven_counter_step != '' && t.proven_counter_step == node.loc.str() {
 		return '${t.visit_expr(*node.target)} += 1'
 	}
@@ -6208,7 +6285,7 @@ pub fn (mut t VTranspiler) visit_ann_assign(node AnnAssign) string {
 		}
 		val_str := t.visit_expr_at(val, .scalar_storage, type_str)
 		if node.target is Name && op == ':=' {
-			t.i64_names[node.target.id] = t.i64_kind(val)
+			t.bind_i64(node.target.id, t.i64_kind(val), val)
 		}
 
 		// Special handling for list initialization
@@ -7083,12 +7160,7 @@ pub fn (mut t VTranspiler) visit_for(node For) string {
 					fname := (call.func as Name).id
 					if fname == 'enumerate' && target_names.len == 2 && call.args.len > 0 {
 						if elts[1] is Name {
-							value_name := (elts[1] as Name).id
-							t.i64_names[value_name] = if t.i64_kind(call.args[0]) == '[]i64' {
-								'i64'
-							} else {
-								''
-							}
+							t.bind_each((elts[1] as Name).id, call.args[0])
 						}
 						mut iter0 := t.visit_for_iter(call.args[0], saved_renames)
 						if t.is_map_expr(call.args[0]) {
@@ -7130,11 +7202,7 @@ pub fn (mut t VTranspiler) visit_for(node For) string {
 					if fname == 'zip' && target_names.len == 2 && call.args.len == 2 {
 						for i, element in elts {
 							if element is Name {
-								t.i64_names[element.id] = if t.i64_kind(call.args[i]) == '[]i64' {
-									'i64'
-								} else {
-									''
-								}
+								t.bind_each(element.id, call.args[i])
 							}
 						}
 						if call.keywords.len > 0 && !zip_disables_strict(call.keywords) {
@@ -7319,7 +7387,7 @@ pub fn (mut t VTranspiler) visit_for(node For) string {
 		target_name := (node.target as Name).id
 		// Infer element type from the iterator
 		elem_type := t.infer_iter_elem_type(node.iter)
-		t.i64_names[target_name] = if t.i64_kind(node.iter) == '[]i64' { 'i64' } else { '' }
+		t.bind_each(target_name, node.iter)
 		if node.iter is Name && t.loop_state.boxed_vararg_vars[node.iter.id]
 			&& target_name !in writebacks {
 			t.var_types[target_name] = 'Any'
@@ -9387,6 +9455,7 @@ fn (mut t VTranspiler) map_python_import(py_module string) string {
 // mut parameter or holding state in a struct field.
 pub fn (mut t VTranspiler) visit_global(node Global) string {
 	t.has_global_decl = true
+	t.wide_lost = true
 	names := node.names.join(', ')
 	return '// global ${names}: prefer mut parameter or struct field over __global'
 }
@@ -9394,6 +9463,7 @@ pub fn (mut t VTranspiler) visit_global(node Global) string {
 // visit_nonlocal emits a comment for Python nonlocal declarations.
 // V closures capture mut variables by reference automatically.
 pub fn (mut t VTranspiler) visit_nonlocal(node Nonlocal) string {
+	t.wide_lost = true
 	names := node.names.join(', ')
 	return '// nonlocal ${names}: V closures capture mut variables by reference automatically'
 }
@@ -9541,6 +9611,7 @@ pub fn (mut t VTranspiler) visit_name(node Name) string {
 		return node.id
 	}
 	if t.is_sys_maxsize_name(Expr(node)) {
+		t.wide_sites['${node.id}@${node.loc}'] = true
 		return 'i64(${native_integer_max})'
 	}
 	// A name bound by `from math import name` is a member of V's math module.
@@ -10478,10 +10549,6 @@ pub fn (mut t VTranspiler) visit_unaryop(node UnaryOp) string {
 			helper := t.require_integer_helper('sub_i64')
 			return "${helper}(0, ${operand}, ${t.integer_site(node.loc)}, 'negation')"
 		}
-		if t.risky_int_expr(*node.operand) {
-			helper := t.require_integer_helper('sub')
-			return "${helper}(0, ${operand}, ${t.integer_site(node.loc)}, 'negation')"
-		}
 		if native_integer_type(typ) && typ !in ['int', 'i64'] {
 			return '-int(${operand})'
 		}
@@ -10567,6 +10634,8 @@ fn (mut t VTranspiler) boxed_equality(a string, b string, at string, bt string) 
 
 // visit_compare emits V code for comparison expressions (Compare).
 pub fn (mut t VTranspiler) visit_compare(node Compare) string {
+	t.follow(*node.left)
+	for operand in node.comparators { t.follow(operand) }
 	if node.ops.len > 1 && node.comparators.len == node.ops.len {
 		return t.visit_compare_chain(node)
 	}
@@ -13069,6 +13138,7 @@ pub fn (mut t VTranspiler) visit_attribute(node Attribute) string {
 		return 'py2v_unsupported_bound_append_${node.bound_append}(${t.visit_expr(node.value)})'
 	}
 	if t.is_sys_maxsize(Expr(node)) {
+		t.wide_sites['@${node.loc}'] = true
 		return 'i64(${native_integer_max})'
 	}
 	if node.api != '' {
@@ -16072,6 +16142,12 @@ fn get_expr_annotation(expr Expr) string {
 
 // Infer the type of an expression for variable tracking
 fn (mut t VTranspiler) infer_expr_type(expr Expr) string {
+	typ := t.infer_typed_expr(expr)
+	// The frontend types no value derived from `sys.maxsize`: it is an int.
+	return if typ == '' && t.emits_i64(expr) { 'int' } else { typ }
+}
+
+fn (mut t VTranspiler) infer_typed_expr(expr Expr) string {
 	if expr is Call {
 		call := expr as Call
 		if call.func is Name && call.func.id in ['list', 'tuple', 'set']
@@ -16160,9 +16236,7 @@ fn (mut t VTranspiler) infer_expr_type(expr Expr) string {
 				return known
 			}
 			// Check if it's a function name - return its return type
-			returned := t.func_return_types[expr.id]
-			// The frontend types no name declared from `sys.maxsize`: it is an int.
-			return if returned == '' && t.emits_i64(expr) { 'int' } else { returned }
+			return t.func_return_types[expr.id]
 		}
 		BinOp {
 			// If either operand is string, result is string (concatenation)
@@ -16398,8 +16472,7 @@ fn (mut t VTranspiler) infer_expr_type(expr Expr) string {
 			if ann != '' {
 				return ann
 			}
-			// Nor the negation of such a value, which a name can be declared from in turn.
-			return if expr is UnaryOp && t.emits_i64(expr) { 'int' } else { '' }
+			return ''
 		}
 	}
 }

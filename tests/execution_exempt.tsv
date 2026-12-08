@@ -6,9 +6,37 @@ async_def_in_async_with	does-not-compile	unknown function: py2v_unsupported_qual
 await_wrappers	differs	Line 1: CPython starts a traceback for asyncio.run() inside a running event loop. V prints nothing.
 bound_append_rebound	does-not-compile	unknown function: py2v_unsupported_bound_append_receiver_identity
 builtin_exit	needs-input	Requires an exit mode argument. The dedicated exit checks supply all modes.
+checked_wide_int_maxsize_derived_cross	differs	CPython prints 9223372036854775808 with exact integers. V stops with py2v_integer_overflow and exits 1.
+checked_wide_int_maxsize_ifexp_cross	differs	CPython prints 9223372036854775807 9223372036854775808 with exact integers. V stops with py2v_integer_overflow and exits 1.
+checked_wide_int_maxsize_minmax_cross	differs	CPython adds 1 to 9223372036854775807 inside min() with exact integers and prints 9223372036854775807. V stops with py2v_integer_overflow and exits 1.
+checked_wide_int_maxsize_minmax_list_cross	differs	CPython prints 4 -9223372036854775809 with exact integers. V stops with py2v_integer_overflow and exits 1.
 checked_wide_int_maxsize_negate_cross	differs	CPython prints -9223372036854775809 with exact integers. V stops with py2v_integer_overflow and exits 1.
+checked_wide_int_maxsize_rebind_derived_cross	differs	CPython prints 9223372036854775808 with exact integers. V stops with py2v_integer_overflow and exits 1.
+checked_wide_int_maxsize_refuse_append	does-not-compile	unknown function: py2v_unsupported_wide_integer
+checked_wide_int_maxsize_refuse_argument	does-not-compile	cannot use `i64` as `int` in argument 1 to `bump`
+checked_wide_int_maxsize_refuse_augmented	does-not-compile	unknown function: py2v_unsupported_wide_integer
+checked_wide_int_maxsize_refuse_call	does-not-compile	unknown function: py2v_unsupported_wide_integer
+checked_wide_int_maxsize_refuse_closure	does-not-compile	unknown function: py2v_unsupported_wide_integer
+checked_wide_int_maxsize_refuse_copy	does-not-compile	unknown function: py2v_unsupported_wide_integer
+checked_wide_int_maxsize_refuse_display	does-not-compile	unknown function: py2v_unsupported_wide_integer
+checked_wide_int_maxsize_refuse_field	does-not-compile	unknown function: py2v_unsupported_wide_integer
+checked_wide_int_maxsize_refuse_global	does-not-compile	unknown function: py2v_unsupported_wide_integer
+checked_wide_int_maxsize_refuse_loop_order	does-not-compile	unknown function: py2v_unsupported_wide_integer
+checked_wide_int_maxsize_refuse_method	does-not-compile	unknown function: py2v_unsupported_wide_integer
+checked_wide_int_maxsize_refuse_nested	does-not-compile	unknown function: py2v_unsupported_wide_integer
+checked_wide_int_maxsize_refuse_operator	does-not-compile	cannot use `i64` as `int` in argument 1 to `math.divide_floored`
+checked_wide_int_maxsize_refuse_return_order	does-not-compile	unknown function: py2v_unsupported_wide_integer
+checked_wide_int_maxsize_refuse_store	does-not-compile	unknown function: py2v_unsupported_wide_integer
+checked_wide_int_maxsize_refuse_sum	does-not-compile	unknown function: py2v_unsupported_wide_integer
+checked_wide_int_maxsize_refuse_text	does-not-compile	unknown function: py2v_unsupported_wide_integer
+checked_wide_int_maxsize_repeat_cross	differs	CPython adds an edge to 9223372036854775807 with exact integers and prints [0, 4, 9223372036854775807, 9223372036854775807]. V stops with py2v_integer_overflow and exits 1.
+checked_wide_int_maxsize_repeat_store_cross	differs	CPython prints [0, 9223372036854775808, 9223372036854775807] with exact integers. V stops with py2v_integer_overflow and exits 1.
 checked_wide_int_maxsize_return_cross	differs	CPython prints 9223372036854775808 with exact integers. V stops with py2v_integer_overflow and exits 1.
+checked_wide_int_maxsize_return_derived_cross	differs	CPython prints 9223372036854775808 with exact integers. V stops with py2v_integer_overflow and exits 1.
+checked_wide_int_maxsize_return_local_cross	differs	CPython prints 9223372036854775808 with exact integers. V stops with py2v_integer_overflow and exits 1.
 checked_wide_int_maxsize_unpack_cross	differs	CPython prints 9223372036854775808 with exact integers. V stops with py2v_integer_overflow and exits 1.
+checked_wide_int_product_refuse_augmented	does-not-compile	unknown function: py2v_unsupported_wide_integer
+checked_wide_int_product_return_cross	differs	CPython prints 9223372036854775808 with exact integers. V stops with py2v_integer_overflow and exits 1.
 checked_wide_int_review_dict_cross	differs	CPython prints 9223372036854775808 with exact integers. V stops with py2v_integer_overflow and exits 1.
 checked_wide_int_review_enumerate_cross	differs	CPython prints 0 9223372036854775808 with exact integers. V stops with py2v_integer_overflow and exits 1.
 checked_wide_int_review_rebind_cross	differs	CPython prints 9223372036854775808 with exact integers. V stops with py2v_integer_overflow and exits 1.
