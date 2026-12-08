@@ -6,6 +6,15 @@ async_def_in_async_with	does-not-compile	unknown function: py2v_unsupported_qual
 await_wrappers	differs	Line 1: CPython starts a traceback for asyncio.run() inside a running event loop. V prints nothing.
 bound_append_rebound	does-not-compile	unknown function: py2v_unsupported_bound_append_receiver_identity
 builtin_exit	needs-input	Requires an exit mode argument. The dedicated exit checks supply all modes.
+checked_wide_int_review_dict_cross	differs	CPython prints 9223372036854775808 with exact integers. V stops with py2v_integer_overflow and exits 1.
+checked_wide_int_review_enumerate_cross	differs	CPython prints 0 9223372036854775808 with exact integers. V stops with py2v_integer_overflow and exits 1.
+checked_wide_int_review_rebind_cross	differs	CPython prints 9223372036854775808 with exact integers. V stops with py2v_integer_overflow and exits 1.
+checked_wide_int_review_rebind_if_cross	differs	CPython prints 9223372036854775808 with exact integers. V stops with py2v_integer_overflow and exits 1.
+checked_wide_int_review_rebind_negate_cross	differs	CPython prints 9223372036854775808 with exact integers. V stops with py2v_integer_overflow and exits 1.
+checked_wide_int_review_return_cross	differs	CPython prints 9223372036854775808 with exact integers. V stops with py2v_integer_overflow and exits 1.
+checked_wide_int_review_slice_cross	differs	CPython prints 9223372036854775808 with exact integers. V stops with py2v_integer_overflow and exits 1.
+checked_wide_int_review_tuple_cross	differs	CPython prints 9223372036854775808 with exact integers. V stops with py2v_integer_overflow and exits 1.
+checked_wide_int_review_zip_cross	differs	CPython prints 9223372036854775808 with exact integers. V stops with py2v_integer_overflow and exits 1.
 comment_unsupported	does-not-compile	undefined ident: `key`
 complex	does-not-compile	invalid number of operand for `+`. Only one allowed on each side.
 comprehension_identifier_replace	does-not-compile	type `Box` has no field named `it`.
