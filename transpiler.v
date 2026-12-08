@@ -10152,8 +10152,128 @@ pub fn (mut t VTranspiler) visit_unaryop(node UnaryOp) string {
 	return '${op}${operand}'
 }
 
+// truth_operand returns the V type of an `or`/`and` operand that is proven a str, int, float,
+// list or dict by its literal or the V type py2v emits for it, else ''. `get(k)` on such a dict
+// has the value type, None counting as the falsy zero.
+fn (t &VTranspiler) truth_operand(e Expr) string {
+	if e !is Constant && e !is Name && e !is Attribute && e !is Call && e !is List {
+		return ''
+	}
+	if e is Call && e.func is Attribute && e.func.attr == 'get' && e.args.len == 1
+		&& e.keywords.len == 0 {
+		table := t.truth_operand(*e.func.value)
+		value := if table.starts_with('map[') { table.all_after(']') } else { '' }
+		return if value in ['string', 'int', 'f64'] { value } else { '' }
+	}
+	declared := t.comparison_type(e)
+	typ := if declared != '' { declared } else { t.map_type(get_expr_annotation(e)) }
+	return if typ in ['string', 'int', 'i64', 'f64'] || typ.starts_with('[]')
+		|| typ.starts_with('map[') {
+		typ
+	} else {
+		''
+	}
+}
+
+fn truth_test(code string, typ string) string {
+	return match typ {
+		'string' { "${code} != ''" }
+		'int', 'i64' { '${code} != 0' }
+		'f64' { '${code} != 0.0' }
+		else { '${code}.len > 0' }
+	}
+}
+
+fn truth_empty(e Expr, typ string) bool {
+	return (e is List && e.elts.len == 0 && typ.starts_with('[]'))
+		|| (e is Dict && e.keys.len == 0 && typ.starts_with('map['))
+}
+
+// truth_choice_type is the one V type of the proven non-bool operands of `a or b`, with an
+// empty list or dict literal taking it, or '' when an operand is unknown or differs.
+fn (t &VTranspiler) truth_choice_type(node BoolOp) string {
+	kinds := node.values.map(t.truth_operand(it))
+	typ := kinds.filter(it != '')[0] or { return '' }
+	for i, v in node.values {
+		if kinds[i] != typ && !truth_empty(v, typ) {
+			return ''
+		}
+	}
+	return typ
+}
+
+// choose_truthy emits Python's `a or b` and `a and b` on proven non-bool operands as the
+// `if` choice with the type's truth test. An operand read twice is a name, literal or field;
+// a first operand that is a call is computed once as the argument of a closure, and the
+// last operand is read once. Any other shape keeps the plain emission.
+fn (mut t VTranspiler) choose_truthy(node BoolOp) ?string {
+	typ := t.truth_choice_type(node)
+	if typ == '' {
+		return none
+	}
+	n := node.values.len
+	for i, v in node.values {
+		if i > 0 && i < n - 1 && !truth_plain(v) {
+			return none
+		}
+	}
+	closure := !truth_plain(node.values[0])
+	if closure && !truth_plain(node.values.last()) {
+		return none
+	}
+	mut codes := []string{}
+	for i, v in node.values {
+		saved_guard := t.loop_state.guard_conditional_loads
+		t.loop_state.guard_conditional_loads = saved_guard || i > 0
+		codes << if truth_empty(v, typ) { '${typ}{}' } else { t.truth_code(v, typ) }
+		t.loop_state.guard_conditional_loads = saved_guard
+	}
+	mut names := codes.clone()
+	if closure {
+		for i in 0 .. n {
+			names[i] = 'py2v_o${i}'
+		}
+	}
+	mut result := names.last()
+	for i := n - 2; i >= 0; i-- {
+		test := truth_test(as_receiver(names[i]), typ)
+		result = if node.op is Or {
+			'if ${test} { ${names[i]} } else { ${result} }'
+		} else {
+			'if ${test} { ${result} } else { ${names[i]} }'
+		}
+	}
+	if !closure {
+		return result
+	}
+	params := names.map('${it} ${typ}').join(', ')
+	return '(fn (${params}) ${typ} { return ${result} }(${codes.join(', ')}))'
+}
+
+fn truth_plain(e Expr) bool {
+	return e is Name || e is Constant || (e is Attribute && e.value is Name)
+		|| (e is List && e.elts.all(it is Constant))
+}
+
+// truth_code emits an operand; `d.get(k)` on a declared dict becomes the lookup whose missing
+// key gives the type's falsy zero, which Python's None also is under `or` and `and`.
+fn (mut t VTranspiler) truth_code(e Expr, typ string) string {
+	if e is Call && e.func is Attribute && e.func.attr == 'get' {
+		zero := match typ {
+			'string' { "''" }
+			'int' { '0' }
+			else { '0.0' }
+		}
+		return '${as_receiver(t.visit_expr(*e.func.value))}[${t.visit_expr(e.args[0])}] or { ${zero} }'
+	}
+	return t.visit_expr(e)
+}
+
 // visit_boolop emits V code for a boolean operation (BoolOp).
 pub fn (mut t VTranspiler) visit_boolop(node BoolOp) string {
+	if chosen := t.choose_truthy(node) {
+		return chosen
+	}
 	op := op_to_symbol(get_bool_op_type(node.op))
 	own := v_prec(op)
 	mut parts := []string{}
@@ -10777,7 +10897,34 @@ pub fn (mut t VTranspiler) visit_call(original Call) string {
 	return t.visit_expr(original)
 }
 
+// int_of_text_or converts `int(text or 0)`, a proven str first and an int literal second, in
+// each branch of the choice: the text is computed once and only a non-empty one is parsed.
+fn (mut t VTranspiler) int_of_text_or(call Call) ?string {
+	if call.args.len != 1 || call.func !is Name || call.func.id != 'int' || call.keywords.len > 0
+		|| call.args[0] !is BoolOp {
+		return none
+	}
+	arg := call.args[0] as BoolOp
+	if arg.op !is Or || arg.values.len != 2 || t.truth_operand(arg.values[0]) != 'string'
+		|| t.truth_operand(arg.values[1]) != 'int' || arg.values[1] !is Constant
+		|| truth_plain(arg.values[0]) {
+		return none
+	}
+	param := Name{
+		id:           'py2v_o0'
+		v_annotation: 'string'
+	}
+	converted := t.visit_expr(Call{
+		...call
+		args: [Expr(param)]
+	})
+	return "(fn (py2v_o0 string) int { return if py2v_o0 != '' { ${converted} } else { ${t.visit_expr(arg.values[1])} } }(${t.visit_expr(arg.values[0])}))"
+}
+
 fn (mut t VTranspiler) visit_call_at(original Call, permit WideSink, permit_type string) string {
+	if converted := t.int_of_text_or(original) {
+		return converted
+	}
 	// A literal Python format string must not silently lose the width,
 	// precision, conversion, or alignment of wide-derived decimal text.
 	if original.func is Attribute && original.func.attr == 'format'
@@ -15693,7 +15840,7 @@ fn (mut t VTranspiler) infer_expr_type(expr Expr) string {
 	if reference_annotation.contains('pyrt.ListRef[') || (expr is Attribute && (expr as Attribute).attr == 'items' && reference_annotation.starts_with('[]')) {
 		return reference_annotation
 	}
-	if is_bool_expr(expr) {
+	if is_bool_expr(expr) && !(expr is BoolOp && t.truth_choice_type(expr) != '') {
 		return 'bool'
 	}
 	match expr {

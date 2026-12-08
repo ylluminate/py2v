@@ -192,7 +192,7 @@ fn visit_print(mut t VTranspiler, node Call, args []string) (string, bool) {
 		}
 
 		// Check if this is a boolean expression (BoolOp, Compare, not X)
-		if is_bool_expr(arg) {
+		if is_bool_expr(arg) && !(arg is BoolOp && t.truth_choice_type(arg) != '') {
 			parts << bool_to_python_str(arg_str)
 			continue
 		}
