@@ -531,6 +531,10 @@ pub fn (mut t VTranspiler) visit_module(node Module) string {
 	t.module_scalar_defaults = map[string]int{}
 	t.i64_consts = map[string]string{}
 	t.i64_wide_returns = map[string]bool{}
+	// Visiting a `sys` import registers it. This pass runs before that, so it registers
+	// the import itself, in the same order, and puts the tables back when it is done.
+	visited_modules := t.imported_modules.clone()
+	visited_aliases := t.init_import_aliases.clone()
 	for stmt in node.body {
 		if stmt is Assign && stmt.targets.len == 1 && stmt.targets[0] is Name {
 			name := (stmt.targets[0] as Name).id
@@ -571,9 +575,26 @@ pub fn (mut t VTranspiler) visit_module(node Module) string {
 					}
 				}
 			}
+			Import {
+				for alias in stmt.names {
+					if alias.name == 'sys' {
+						t.imported_modules[alias.asname or { 'sys' }] = true
+						t.init_import_aliases[alias.asname or { 'sys' }] = 'sys'
+					}
+				}
+			}
+			ImportFrom {
+				for alias in stmt.names {
+					if stmt.level == 0 && (stmt.mod or { '' }) == 'sys' && alias.name == 'maxsize' {
+						t.init_import_aliases[alias.asname or { 'maxsize' }] = 'sys.maxsize'
+					}
+				}
+			}
 			else {}
 		}
 	}
+	t.imported_modules = visited_modules.clone()
+	t.init_import_aliases = visited_aliases.clone()
 	t.call_signatures = signatures
 	t.module_safe_signatures = signatures.clone()
 	t.module_functions = map[string]bool{}
@@ -16139,7 +16160,9 @@ fn (mut t VTranspiler) infer_expr_type(expr Expr) string {
 				return known
 			}
 			// Check if it's a function name - return its return type
-			return t.func_return_types[expr.id]
+			returned := t.func_return_types[expr.id]
+			// The frontend types no name declared from `sys.maxsize`: it is an int.
+			return if returned == '' && t.emits_i64(expr) { 'int' } else { returned }
 		}
 		BinOp {
 			// If either operand is string, result is string (concatenation)
@@ -16375,7 +16398,8 @@ fn (mut t VTranspiler) infer_expr_type(expr Expr) string {
 			if ann != '' {
 				return ann
 			}
-			return ''
+			// Nor the negation of such a value, which a name can be declared from in turn.
+			return if expr is UnaryOp && t.emits_i64(expr) { 'int' } else { '' }
 		}
 	}
 }
