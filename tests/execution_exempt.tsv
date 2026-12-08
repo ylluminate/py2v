@@ -6,6 +6,9 @@ async_def_in_async_with	does-not-compile	unknown function: py2v_unsupported_qual
 await_wrappers	differs	Line 1: CPython starts a traceback for asyncio.run() inside a running event loop. V prints nothing.
 bound_append_rebound	does-not-compile	unknown function: py2v_unsupported_bound_append_receiver_identity
 builtin_exit	needs-input	Requires an exit mode argument. The dedicated exit checks supply all modes.
+checked_wide_int_maxsize_negate_cross	differs	CPython prints -9223372036854775809 with exact integers. V stops with py2v_integer_overflow and exits 1.
+checked_wide_int_maxsize_return_cross	differs	CPython prints 9223372036854775808 with exact integers. V stops with py2v_integer_overflow and exits 1.
+checked_wide_int_maxsize_unpack_cross	differs	CPython prints 9223372036854775808 with exact integers. V stops with py2v_integer_overflow and exits 1.
 checked_wide_int_review_dict_cross	differs	CPython prints 9223372036854775808 with exact integers. V stops with py2v_integer_overflow and exits 1.
 checked_wide_int_review_enumerate_cross	differs	CPython prints 0 9223372036854775808 with exact integers. V stops with py2v_integer_overflow and exits 1.
 checked_wide_int_review_rebind_cross	differs	CPython prints 9223372036854775808 with exact integers. V stops with py2v_integer_overflow and exits 1.
@@ -96,7 +99,7 @@ sqlite_row_comprehension	needs-sqlite	V cannot link thirdparty/sqlite.	windows
 sqlite_row_unpack	needs-sqlite	V cannot link thirdparty/sqlite.	windows
 sqlite_runtime	needs-sqlite	V cannot link thirdparty/sqlite.	windows
 sqlite_untyped_handles	needs-sqlite	V cannot link thirdparty/sqlite.	windows
-std_decl_maxsize_stored	does-not-compile	undefined variable: `sys` (sys.maxsize is inlined only in comparisons: py2v arithmetic on a stored wide value wraps)
+std_decl_maxsize_stored	differs	CPython prints 9223372036854775808 and -9223372036854775809 with exact integers. V stops with py2v_integer_overflow at the first and exits 1.
 std_decl_sys_before_import	does-not-compile	undefined ident: `sys` (read before its import; CPython raises NameError)
 std_decl_user_float	does-not-compile	cannot cast string to `f64` (a user-defined float is not the builtin)
 stdio	does-not-compile	undefined ident: `sys`

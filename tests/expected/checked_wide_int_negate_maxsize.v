@@ -30,7 +30,7 @@ fn main() {
 	highest := i64(9223372036854775807)
 	println(highest.str() + ' ' + lowest.str() + ' ' + (py2v_integer_sub_i641(0, highest, 'checked_wide_int_negate_maxsize.py:5', 'negation')).str())
 	println((py2v_integer_sub_i641(i64(9223372036854775807), 1, 'checked_wide_int_negate_maxsize.py:6', 'subtraction')).str() + ' ' + (py2v_integer_sub_i641(0, i64(9223372036854775807), 'checked_wide_int_negate_maxsize.py:6', 'negation')).str() + ' ' + (+highest).str())
-	println((lowest + highest).str() + ' ' + (py2v_integer_add_i641(py2v_integer_sub_i641(highest, 1, 'checked_wide_int_negate_maxsize.py:7', 'subtraction'), 1, 'checked_wide_int_negate_maxsize.py:7', 'addition')).str())
+	println((py2v_integer_add_i641(lowest, highest, 'checked_wide_int_negate_maxsize.py:7', 'addition')).str() + ' ' + (py2v_integer_add_i641(py2v_integer_sub_i641(highest, 1, 'checked_wide_int_negate_maxsize.py:7', 'subtraction'), 1, 'checked_wide_int_negate_maxsize.py:7', 'addition')).str())
 	big := i64(9223372036854775807)
 	println((py2v_integer_sub_i641(0, big, 'checked_wide_int_negate_maxsize.py:9', 'negation')).str() + ' ' + (py2v_integer_sub_i641(py2v_integer_sub_i641(0, big, 'checked_wide_int_negate_maxsize.py:9', 'negation'), 1, 'checked_wide_int_negate_maxsize.py:9', 'subtraction')).str() + ' ' + (py2v_integer_sub_i641(0, py2v_integer_sub_i641(0, big, 'checked_wide_int_negate_maxsize.py:9', 'negation'), 'checked_wide_int_negate_maxsize.py:9', 'negation')).str())
 }
