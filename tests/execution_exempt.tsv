@@ -90,6 +90,26 @@ sqlite_untyped_handles	needs-sqlite	V cannot link thirdparty/sqlite.	windows
 std_decl_maxsize_stored	does-not-compile	undefined variable: `sys` (sys.maxsize is inlined only in comparisons: py2v arithmetic on a stored wide value wraps)
 std_decl_sys_before_import	does-not-compile	undefined ident: `sys` (read before its import; CPython raises NameError)
 std_decl_user_float	does-not-compile	cannot cast string to `f64` (a user-defined float is not the builtin)
+std_defaultdict_escape_argument	does-not-compile	unknown function: py2v_unsupported_defaultdict (`d` passed to a call)
+std_defaultdict_escape_assign	does-not-compile	unknown function: py2v_unsupported_defaultdict (`d` assigned to another name)
+std_defaultdict_escape_dict	does-not-compile	unknown function: py2v_unsupported_defaultdict (`d` in a dict display)
+std_defaultdict_escape_factory	does-not-compile	unknown function: py2v_unsupported_defaultdict (list factory with no declared element type)
+std_defaultdict_escape_format	does-not-compile	unknown function: py2v_unsupported_defaultdict (`d` passed to str.format)
+std_defaultdict_escape_global	does-not-compile	undefined ident: `d`, after py2v_unsupported_defaultdict (`d` declared global)
+std_defaultdict_escape_item	does-not-compile	unknown function: py2v_unsupported_defaultdict (list item borrowed, popped or sliced; comprehension with several loops)
+std_defaultdict_escape_lambda	does-not-compile	unknown function: py2v_unsupported_defaultdict (`d` captured by a lambda)
+std_defaultdict_escape_list	does-not-compile	unknown function: py2v_unsupported_defaultdict (`d` in a list display)
+std_defaultdict_escape_nested	does-not-compile	unknown function: py2v_unsupported_defaultdict (`d` captured by a nested function)
+std_defaultdict_escape_nonlocal	does-not-compile	unknown function: py2v_unsupported_defaultdict (`d` declared nonlocal)
+std_defaultdict_escape_order	does-not-compile	unknown function: py2v_unsupported_defaultdict (the map read again while an update or print still uses it)
+std_defaultdict_escape_peek	does-not-compile	unknown function: py2v_unsupported_defaultdict (`d` passed to a function that reads a missing key)
+std_defaultdict_escape_percent	does-not-compile	unknown function: py2v_unsupported_defaultdict (`d` formatted with %)
+std_defaultdict_escape_return	does-not-compile	unknown function: py2v_unsupported_defaultdict (`d` returned)
+std_defaultdict_escape_set	does-not-compile	unknown function: py2v_unsupported_defaultdict (`d` in a set display)
+std_defaultdict_escape_tuple	does-not-compile	unknown function: py2v_unsupported_defaultdict (`d` in a tuple display)
+std_defaultdict_review_refuse_lambda	does-not-compile	unknown function: py2v_unsupported_defaultdict
+std_defaultdict_review_refuse_seed	does-not-compile	unknown function: py2v_unsupported_defaultdict
+std_defaultdict_review_refuse_text	does-not-compile	unknown function: py2v_unsupported_defaultdict
 std_string_shadow_global	does-not-compile	undefined ident: `digits` (a module name rebound through `global` is not declared; it must not read as the constant)
 stdio	does-not-compile	undefined ident: `sys`
 subparser_nonargparse	does-not-compile	cannot use `CustomBuilder` as `Any` in argument 1 to `add_custom_py`
@@ -118,3 +138,8 @@ with	does-not-compile	cannot use `MockFile` as type `Any` in return argument
 with_file_cleanup	does-not-compile	cannot use `Any` as `string` in argument 1 to `os.create`
 with_open	does-not-compile	unknown function: namedTemporaryFile
 yield_from	does-not-compile	expected 1 argument, but got 0
+std_defaultdict_use_del	does-not-compile	Deleting an absent key must raise KeyError; native V map.delete cannot.
+std_defaultdict_repair_del_absent	does-not-compile	Native map lowering would produce a wrong observable result.
+std_defaultdict_repair_views_print	does-not-compile	Native map lowering would produce a wrong observable result.
+std_defaultdict_repair_iter_resize	does-not-compile	Native map lowering would produce a wrong observable result.
+std_defaultdict_repair_store_order	does-not-compile	Native map lowering would produce a wrong observable result.

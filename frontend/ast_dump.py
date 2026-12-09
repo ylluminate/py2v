@@ -2811,6 +2811,7 @@ def _node_to_dict(node: ast.AST, mutable_vars: Set[str],
         result["v_annotation"] = "u64"
     if isinstance(node, (ast.Name, ast.Attribute)) and getattr(node, "_class_path", ""):
         result["class_path"] = node._class_path
+    result.update(getattr(node, "_defaultdict_facts", {}))
     return result
 
 
@@ -11036,12 +11037,141 @@ def _encode_local_identifiers(tree, table):
     return bool(renamed)
 
 
+def _mark_defaultdict_uses(tree: ast.Module, source: str) -> None:
+    """Mark each `defaultdict` binding whose name a V map cannot keep exact. Syntax only."""
+    nodes = list(ast.walk(tree))
+    parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
+    aliases = {"defaultdict"} | {getattr(n, "asname", "") for n in nodes if getattr(n, "name", "") == "defaultdict"}
+    aliases -= {None, ""} | {n.name for n in nodes if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
+    rebound = {getattr(n, key, None) for n in nodes for key in ("name", "arg", "asname", "id")
+               if not isinstance(getattr(n, "ctx", None), ast.Load)}
+    builtins = {"len", "print", "str", "repr"} - rebound
+    readers = builtins | {"sum", "sorted", "min", "max", "list", "any", "all", "join", "tuple",
+                          "set", "enumerate", "zip", "reversed"} - rebound
+    # The backend keeps only the first loop of such a comprehension when it cannot type it.
+    nested = {n for c in nodes if len(getattr(c, "generators", ())) > 1 for n in ast.walk(c)}
+    called = {n: getattr(n.func, "attr", getattr(n.func, "id", ""))
+              for n in nodes if isinstance(n, ast.Call)}
+
+    def scope_of(node):
+        while not isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            node = parents[node]
+        return node
+
+    def reads_map_in_iteration(loop, name, has_key=True):
+        # d[k] cannot grow d when k is the current key of for k in d
+        # (or for k, v in d.items()). Other subscripts may grow the map.
+        target = loop.target
+        if isinstance(target, (ast.Tuple, ast.List)) and target.elts:
+            target = target.elts[0]
+        key = target.id if has_key and isinstance(target, ast.Name) else None
+        bodies = loop.body if isinstance(loop, ast.For) else [parents[loop]]
+        subs = [n for body in bodies for n in ast.walk(body)
+                if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name)
+                and n.value.id == name]
+        if not subs:
+            return False
+        if key is None or any(not isinstance(n.slice, ast.Name) or n.slice.id != key for n in subs):
+            return True
+        # A key variable rebound in the loop body ceases to be a proven key.
+        return any(isinstance(n, ast.Name) and n.id == key and
+                   isinstance(n.ctx, (ast.Store, ast.Del))
+                   for body in bodies for n in ast.walk(body))
+
+    def escape(node, listed):
+        parent, outer = parents[node], parents.get(parents[node])
+        node._defaultdict = True  # list_refs.py leaves its text to the backend
+        # `late` runs after this use in Python. V may not keep that order, so it is refused.
+        late, reads_only = [], True
+        if not isinstance(node.ctx, ast.Load):
+            return "bound again or deleted"
+        if node in nested:
+            return "used in a comprehension with several loops"
+        if isinstance(parent, ast.Subscript) and parent.value is node:
+            # V's map.delete silently ignores missing keys; Python raises KeyError.
+            if isinstance(parent.ctx, ast.Del):
+                return "deleting a missing key would not raise KeyError"
+            # Python evaluates the RHS before the target of a simple assignment.
+            # V can instead evaluate the computed map key first.
+            if isinstance(outer, ast.Assign) and parent in outer.targets and (
+                    not isinstance(parent.slice, ast.Constant)
+                    and any(isinstance(n, ast.Call) for n in ast.walk(outer.value))
+                    or any(isinstance(n, ast.Call) for n in ast.walk(parent.slice))
+                    and not isinstance(outer.value, (ast.Constant, ast.Name))):
+                return "subscript assignment may reverse evaluation order"
+            call, update = parents.get(outer), isinstance(outer, ast.AugAssign)
+            # A list read is V's own array: outside these, a change could miss the map.
+            if listed and (update and outer.target is parent or isinstance(parent.ctx, ast.Load) and not (
+                    isinstance(outer, (ast.For, ast.comprehension, ast.Compare, ast.BinOp, ast.Return,
+                                       ast.UnaryOp, ast.If, ast.While, ast.Expr, ast.FormattedValue))
+                    or isinstance(outer, ast.Assign) and isinstance(outer.targets[0], ast.Name)
+                    or isinstance(outer, ast.Subscript) and not isinstance(outer.slice, ast.Slice)
+                    or getattr(outer, "attr", "") in ("append", "extend", "count", "index", "copy")
+                    or called.get(outer) in readers)):
+                return "handing out a list that could be changed"
+            if update and outer.target is parent:
+                late, reads_only = [outer.value], False
+            elif isinstance(outer, ast.Attribute) and isinstance(call, ast.Call) and call.func is outer:
+                late, reads_only = call.args, False
+                parent._defaultdict_facts = {"append_receiver": outer.attr in ("append", "extend")}
+        elif (isinstance(parent, ast.Attribute) and isinstance(outer, ast.Call)
+              and outer.func is parent and parent.attr in ("get", "keys", "values", "items")):
+            if parent.attr != "get":
+                view_use = parents.get(outer)
+                # V materializes keys/values/items as containers. A Python dict view
+                # is live, has distinct text, and cannot be indexed like a list.
+                if not isinstance(view_use, (ast.For, ast.comprehension)) or view_use.iter is not outer:
+                    return "dictionary view would escape its iteration"
+                if reads_map_in_iteration(view_use, node.id, parent.attr != "values"):
+                    return "dictionary may grow during view iteration"
+            late = outer.args
+        elif (isinstance(parent, ast.Call) and node in parent.args
+              and getattr(parent.func, "id", None) in builtins):
+            late = parent.args[parent.args.index(node) + 1:] if parent.func.id == "print" else []
+        elif not (isinstance(parent, ast.Compare) and parent.comparators[-1] is node
+                  and isinstance(parent.ops[-1], (ast.In, ast.NotIn))
+                  or isinstance(parent, (ast.For, ast.comprehension)) and parent.iter is node
+                  and not reads_map_in_iteration(parent, node.id)
+                  or isinstance(parent, ast.FormattedValue) and parent.format_spec is None
+                  and parent.conversion != ord("a")):
+            if isinstance(parent, (ast.keyword, ast.Starred, ast.FormattedValue)):
+                parent = outer
+            text = ast.get_source_segment(source, parent) or node.id
+            return f"used in `{text.splitlines()[0]}`"
+        again = any(isinstance(n, ast.Name) and n.id == node.id
+                    and (not reads_only or isinstance(parents[n], ast.Subscript))
+                    for part in late for n in ast.walk(part))
+        return "read again while still in use" if again else ""
+
+    for stmt in (n for n in nodes if isinstance(n, (ast.Assign, ast.AnnAssign))):
+        target = stmt.targets[0] if isinstance(stmt, ast.Assign) else stmt.target
+        if not isinstance(target, ast.Name) or called.get(stmt.value) not in aliases:
+            continue
+        scope, name, reason = scope_of(stmt), target.id, ""
+        listed = any(getattr(a, "id", "") == "list" for a in stmt.value.args)
+        for node in ast.walk(scope):
+            if isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
+                reason = f"declared {type(node).__name__.lower()}"
+            elif isinstance(node, ast.Name) and node.id == name and node is not target:
+                inner = scope_of(node)
+                if inner is scope:
+                    reason = escape(node, listed)
+                elif not any(isinstance(n, ast.arg) and n.arg == name or isinstance(n, ast.Name)
+                             and n.id == name and not isinstance(n.ctx, ast.Load)
+                             for n in ast.walk(inner)):
+                    reason = "captured by a nested function or lambda"
+            if reason:
+                stmt._defaultdict_facts = {"defaultdict_escape": f"`{name}` is {reason}"}
+                break
+
+
 def process_file(file_path: str, project: Optional[ProjectFacts] = None) -> str:
     """Parse, analyze, and return enriched JSON AST."""
     with open(file_path, "r", encoding="utf-8") as f:
         source = f.read()
 
     tree = ast.parse(source, filename=file_path)
+    _mark_defaultdict_uses(tree, source)
     _drop_overwritten_definitions(tree)
     _plan_overload_definitions(tree)
     _refuse_unsupported_format_fields(tree)

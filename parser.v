@@ -654,6 +654,7 @@ fn parse_assign(m map[string]json2.Any) Assign {
 		is_typevar_assign: m['is_typevar_assign'] or { json2.Any(false) }.bool()
 		literal_values:    (m['literal_values'] or { json2.Any([]json2.Any{}) }).as_array().map(it.str())
 		literal_name:      m['literal_name'] or { json2.Any('') }.str()
+		escape:            m['defaultdict_escape'] or { json2.Any('') }.str()
 	}
 }
 
@@ -691,6 +692,7 @@ fn parse_ann_assign(m map[string]json2.Any) AnnAssign {
 		value:      parse_optional_expr(m['value'] or { json2.Any(json2.Null{}) })
 		simple:     m['simple'] or { json2.Any(0) }.int()
 		loc:        parse_location(m)
+		escape:     m['defaultdict_escape'] or { json2.Any('') }.str()
 	}
 }
 
@@ -1332,6 +1334,7 @@ fn parse_subscript(m map[string]json2.Any) Subscript {
 		loc:           parse_location(m)
 		v_annotation:  parse_type_annotation(m)
 		is_annotation: m['is_annotation'] or { json2.Any(false) }.bool()
+		appended:      m['append_receiver'] or { json2.Any(false) }.bool()
 	}
 }
 

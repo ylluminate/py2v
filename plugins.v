@@ -204,6 +204,11 @@ fn visit_print(mut t VTranspiler, node Call, args []string) (string, bool) {
 		// Check if this is a Name that refers to a known bool variable
 		if arg is Name {
 			n := arg as Name
+			// A defaultdict name arrives as its CPython text already.
+			if t.defaultdict_vars[n.id] {
+				parts << arg_str
+				continue
+			}
 			if t.loop_state.boxed_vararg_vars[n.id] {
 				t.add_using('pyrt')
 				parts << 'pyrt.str(${arg_str})'

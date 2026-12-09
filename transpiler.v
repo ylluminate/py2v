@@ -58,6 +58,8 @@ mut:
 	current_gen_ch              string
 	func_param_types            map[string][]string // module function -> the V types of its parameters
 	var_types                   map[string]string
+	defaultdict_vars            map[string]bool
+	defaultdict_readers         map[string]string // reader helper kind -> its map type
 	// Exact numeric element provenance; []f64 by itself does not prove Python floats.
 	sum_list_kinds            map[string]string
 	sum_float_results         map[string]bool
@@ -1406,6 +1408,9 @@ fn (mut t VTranspiler) integer_helper_declaration(kind string, name string) stri
 // runtime_helper_declaration returns the V source of the run-time helper `kind`.
 fn (mut t VTranspiler) runtime_helper_declaration(kind string) string {
 	name := t.runtime_helper_name(kind)
+	if map_type := t.defaultdict_readers[kind] {
+		return defaultdict_reader(name, map_type)
+	}
 	if kind.starts_with('integer_') || kind.starts_with('numeric_') {
 		return t.integer_helper_declaration(kind, name)
 	}
@@ -3643,6 +3648,8 @@ pub fn (mut t VTranspiler) visit_function_def(node FunctionDef) string {
 
 	// Save var_types and escaped_identifiers for function scope (keep globals, reset locals)
 	saved_var_types := t.var_types.clone()
+	saved_defaultdict_vars := t.defaultdict_vars.clone()
+	t.defaultdict_vars = map[string]bool{}
 	saved_sum_list_kinds := t.sum_list_kinds.clone()
 	t.sum_list_kinds = map[string]string{}
 	saved_sum_array_binding := t.sum_array_binding
@@ -4302,6 +4309,7 @@ pub fn (mut t VTranspiler) visit_function_def(node FunctionDef) string {
 	}
 
 	// Restore var_types and escaped_identifiers from parent scope
+	t.defaultdict_vars = saved_defaultdict_vars.clone()
 	t.var_types = saved_var_types.clone()
 	t.sum_list_kinds = saved_sum_list_kinds.clone()
 	t.escaped_identifiers = saved_escaped_identifiers.clone()
@@ -5074,6 +5082,22 @@ fn (mut t VTranspiler) visit_assignment(node Assign, package_initializer bool) s
 		if cls != '' {
 			t.var_types[(node.targets[0] as Name).id] = cls
 		}
+	}
+	// `d = defaultdict(T)` from `collections` is a map only while no use of `d` escapes.
+	if node.targets.len == 1 && node.targets[0] is Name && node.value is Call
+		&& t.is_collections_defaultdict(node.value as Call)
+		&& !(node.value as Call).args.any(it is Name && (it as Name).id == 'Any')
+		&& !t.is_class_defaultdict(node.value as Call) {
+		tname := (node.targets[0] as Name).id
+		val_type := t.defaultdict_factory_type(node.value as Call)
+		mut reason := node.escape
+		if val_type !in ['int', 'string', 'f64', 'bool'] {
+			reason = 'defaultdict factory or initializer is not statically supported'
+		}
+		if reason != '' { return t.unsupported_site('defaultdict', reason, '') }
+		t.var_types[tname] = 'map[string]${val_type}'
+		t.defaultdict_vars[tname] = true
+		return 'mut ${tname} := map[string]${val_type}{}'
 	}
 	// Track variables assigned from Path(...) constructor so path-property
 	// attributes (.name, .parent, .stem, .suffix) can be translated correctly.
@@ -5987,6 +6011,46 @@ fn (mut t VTranspiler) visit_aug_assign_once(node AugAssign, op_type string, tar
 	return '${target} ${op_sym}= ${val}'
 }
 
+// name_unshadowed tells that no parameter, local, loop target or module name of the
+// program stands where `name` is read, so it is still the import or builtin of that name.
+fn (t VTranspiler) name_unshadowed(name string) bool {
+	return name !in t.local_idents && name !in t.module_idents && !t.is_bound_in_scope(name)
+		&& !t.loop_idents[t.binding_spelling(name)] && t.lambda_params[name] == 0
+}
+
+// is_collections_defaultdict accepts `collections.defaultdict` and the name imported from it.
+fn (t VTranspiler) is_collections_defaultdict(call Call) bool {
+	f := call.func
+	if f is Attribute && f.attr == 'defaultdict' && f.value is Name {
+		name := (f.value as Name).id
+		return t.name_unshadowed(name) && t.init_import_aliases[name] == 'collections'
+	}
+	return f is Name && t.name_unshadowed(f.id)
+		&& t.init_import_aliases[f.id] == 'collections.defaultdict'
+}
+
+// is_class_defaultdict tells `defaultdict(Class)` of a class the program defines, called by
+// that name: it stays the plain map of that class that such a call already was.
+fn (t VTranspiler) is_class_defaultdict(call Call) bool {
+	return call.func is Name && (call.func as Name).id == 'defaultdict' && call.args.len == 1
+		&& call.keywords.len == 0 && call.args[0] is Name
+		&& (call.args[0] as Name).id in t.known_classes
+}
+
+// Recognize only unshadowed builtin factories with V zero defaults.
+fn (t VTranspiler) defaultdict_factory_type(call Call) string {
+	if call.args.len != 1 || call.keywords.len != 0 || call.args[0] !is Name {
+		return ''
+	}
+	name := (call.args[0] as Name).id
+	if !t.name_unshadowed(name) || name in t.module_functions
+		|| name in t.known_classes || name in t.init_import_aliases {
+		return ''
+	}
+	at := ['int', 'str', 'float', 'bool', 'list'].index(name)
+	return ['int', 'string', 'f64', 'bool', 'list'][at] or { '' }
+}
+
 // visit_ann_assign emits V code for an AnnAssign statement.
 pub fn (mut t VTranspiler) visit_ann_assign(node AnnAssign) string {
 	was_bound := node.target is Name && t.is_bound_in_scope(node.target.id)
@@ -6033,6 +6097,22 @@ pub fn (mut t VTranspiler) visit_ann_assign(node AnnAssign) string {
 	if val := node.value {
 		if is_wide_container_type(type_str) {
 			return '${kw}${target} ${op} ${t.refuse_wide('unsigned values in containers are unsupported')}'
+		}
+		// An annotated `defaultdict(T)` is the map its annotation declares.
+		if val is Call && type_str.starts_with('map[') && t.is_collections_defaultdict(val as Call) {
+			factory := t.defaultdict_factory_type(val as Call)
+			value_type := type_str.all_after(']')
+			if node.target is Name && node.escape == '' && (factory == value_type
+				|| (factory == 'list'
+					&& (value_type.starts_with('[]') || value_type.starts_with('&pyrt.ListRef[')))) {
+				t.defaultdict_vars[(node.target as Name).id] = true
+				mut keyword := kw
+				if op == ':=' { keyword = 'mut ' }
+				return '${keyword}${target} ${op} ${type_str}{}'
+			}
+			mut reason := 'annotated defaultdict factory or initializer is not statically supported'
+			if node.escape != '' { reason = node.escape }
+			return '${kw}${target} ${op} ${t.unsupported_site('defaultdict', reason, '')}'
 		}
 		val_str := t.visit_expr_at(val, .scalar_storage, type_str)
 
@@ -7165,6 +7245,8 @@ fn (mut t VTranspiler) visit_for_iter(expr Expr, before map[string]string) strin
 		t.add_using('pyrt')
 		return 'pyrt.elements(${code})'
 	}
+	// V ranges a map by key and value; Python ranges it by key.
+	if expr is Name && t.defaultdict_vars[expr.id] { return '${code}.keys()' }
 	return code
 }
 
@@ -8934,6 +9016,9 @@ pub fn (mut t VTranspiler) visit_import_from(node ImportFrom) string {
 	for alias in node.names {
 		local := alias.asname or { alias.name }
 		if local == '*' {
+			if constructor_module == 'collections' {
+				t.init_import_aliases['defaultdict'] = 'collections.defaultdict'
+			}
 			for name in t.init_star_names(constructor_module) {
 				t.init_import_aliases[name] = join_dotted(constructor_module, name)
 			}
@@ -12395,6 +12480,13 @@ fn (mut t VTranspiler) visit_call_at(original Call, permit WideSink, permit_type
 	}
 
 	// Try builtin dispatch
+	if fname in ['print', 'str', 'repr'] {
+		for i, arg in node.args {
+			text := t.defaultdict_text(arg) or { continue }
+			if fname != 'print' && node.args.len == 1 { return text }
+			vargs[i] = text
+		}
+	}
 	result, handled := dispatch_builtin(mut t, fname, node, vargs)
 	if handled {
 		return result
@@ -12963,6 +13055,37 @@ fn (mut t VTranspiler) emit_string_index(value string, index Expr, catchable boo
 	return '(${helper}(${value}, ${numeric_offset}, none) or { panic(err) })'
 }
 
+// defaultdict_text is CPython's text for a defaultdict name, or a stop where inexact.
+fn (mut t VTranspiler) defaultdict_text(expr Expr) ?string {
+	name := if expr is Name { expr.id } else { '' }
+	if !t.defaultdict_vars[name] { return none }
+	value := t.var_types[name].all_after('map[string]')
+	factory := match value {
+		'int', 'bool' { value }
+		'string' { 'str' }
+		'f64' { 'float' }
+		'[]int', '[]string', '&pyrt.ListRef[int]', '&pyrt.ListRef[string]' { 'list' }
+		else { return t.unsupported_site('defaultdict', 'defaultdict text is not exact', '') }
+	}
+	t.add_using('pyrt')
+	return "pyrt.defaultdict_repr('${factory}', ${t.visit_expr(expr)})"
+}
+
+// defaultdict_reader declares the read of one defaultdict map type, inserting a missing
+// key. It is monomorphic: V miscompiles generic returns in a program that imports pyrt.
+fn defaultdict_reader(name string, map_type string) string {
+	key := map_type.all_after('[').all_before(']')
+	value := map_type.all_after(']')
+	item := value.all_after('[').all_before_last(']')
+	mut list := 'pyrt.list_ref[${item}]([]${item}{})'
+	if value.starts_with('[]') { list = '${value}{}' }
+	scalar := ['int', 'f64', 'bool', 'string'].index(value)
+	missing := ['0', '0.0', 'false', "''"][scalar] or { list }
+	return 'fn ${name}(mut values ${map_type}, key ${key}) ${value} {\n' +
+		'\tif key !in values {\n\t\tvalues[key] = ${missing}\n\t}\n' +
+		'\treturn values[key] or { ${missing} }\n}'
+}
+
 // visit_subscript emits V code for subscript access (Subscript).
 pub fn (mut t VTranspiler) visit_subscript(node Subscript) string {
 	value := as_receiver(t.visit_expr(node.value))
@@ -13113,6 +13236,16 @@ pub fn (mut t VTranspiler) visit_subscript(node Subscript) string {
 		container := t.infer_expr_type(node.value)
 		if container.starts_with('[]') || container in ['string', 'array'] {
 			index = 'int(${index})'
+		}
+	}
+	if node.ctx is Load && node.value is Name && t.defaultdict_vars[(node.value as Name).id] {
+		holder := t.var_types[(node.value as Name).id]
+		// V's own `d[k] << x` inserts a missing plain list.
+		if !(node.appended && holder.all_after(']').starts_with('[]')) {
+			kind := 'defaultdict_' + holder.replace('[]', 'list_').replace_each(['[', '_', ']',
+				'_', '.', '_', '&', 'ref_']).trim_right('_').to_lower()
+			t.defaultdict_readers[kind] = holder
+			return '${t.runtime_helper(kind)}(mut ${value}, ${index})'
 		}
 	}
 	return '${value}[${index}]'
@@ -14539,6 +14672,10 @@ pub fn (mut t VTranspiler) visit_joined_str(node JoinedStr) string {
 				}
 			}
 			FormattedValue {
+				if text := t.defaultdict_text(val.value) {
+					inner += '\${${text}}'
+					continue
+				}
 				if spec := fstring_constant_spec(val) {
 					if spec.len > 0 && spec[spec.len - 1] in [`b`, `o`, `x`, `X`] {
 						inner += '\${${t.visit_radix_format(val.value, spec)}}'
