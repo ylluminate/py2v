@@ -3377,6 +3377,47 @@ def _mark_math_members(tree: ast.Module, table: Optional[symbols.SymbolTable]) -
                 node._math_member = member
 
 
+def _inline_string_constants(tree: ast.Module, table: Optional[symbols.SymbolTable]) -> bool:
+    """Replace each read of `ascii_lowercase`, `ascii_uppercase`, `ascii_letters`, `digits`
+    or `punctuation` of Python's `string` module by the text it holds, and say whether any
+    was replaced. A name is such a read when every binding of it is the same import:
+    `from string import digits` for `digits`, `import string` for `string.digits`."""
+    import string
+    if table is None:
+        return False
+    paths: Dict[int, List[str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)) and not getattr(node, "level", 0):
+            for alias in node.names:
+                path = ".".join(filter(None, [getattr(node, "module", None), alias.name]))
+                paths.setdefault(getattr(alias, "_binding", None), []).append(path)
+    imported = {binding: found[0] for binding, found in paths.items()
+                if binding is not None and len(set(found)) == 1
+                and len(table.bindings[binding].sites) == len(found)}
+    texts = {"string." + name: getattr(string, name) for name in (
+        "ascii_lowercase", "ascii_uppercase", "ascii_letters", "digits", "punctuation")}
+    replaced = []
+
+    class Inline(ast.NodeTransformer):
+        def visit_Name(self, node: ast.Name) -> ast.AST:
+            return self.text(node, imported.get(getattr(node, "_binding", None), ""))
+
+        def visit_Attribute(self, node: ast.Attribute) -> ast.AST:
+            base = node.value
+            if isinstance(base, ast.Name) and imported.get(getattr(base, "_binding", None)) == "string":
+                return self.text(node, "string." + node.attr)
+            return self.generic_visit(node)
+
+        def text(self, node: ast.expr, path: str) -> ast.AST:
+            if path not in texts or not isinstance(node.ctx, ast.Load):
+                return node
+            replaced.append(path)
+            return ast.copy_location(ast.Constant(texts[path]), node)
+
+    Inline().visit(tree)
+    return bool(replaced)
+
+
 def _annotation_for_type(types: List[Dict[str, Any]], type_id: int) -> Optional[str]:
     """The Python annotation that spells a fully known inferred type, or None."""
     entry = types[type_id]
@@ -11034,6 +11075,8 @@ def process_file(file_path: str, project: Optional[ProjectFacts] = None) -> str:
     qualified_locals = _qualify_nested_functions(tree, table, project, siblings)
     returned = _return_branch_definitions(tree, table)
     if selected or qualified or qualified_locals or returned:
+        table = _resolve_bindings(tree)
+    if _inline_string_constants(tree, table):
         table = _resolve_bindings(tree)
     _mark_math_members(tree, table)
     _unquote_annotations(tree, table)
