@@ -13003,6 +13003,11 @@ fn (mut t VTranspiler) visit_call_at(original Call, permit WideSink, permit_type
 		if attr_node.attr == 'zfill' && (node.keywords.len > 0 || node.args.any(it is Starred)) {
 			return t.unsupported_site('zfill_width', 'zfill needs one positional width', '')
 		}
+		if attr_node.attr in ['strip', 'lstrip', 'rstrip']
+			&& (node.keywords.len > 0 || node.args.any(it is Starred)) {
+			return t.unsupported_site('string_trim_arguments',
+				'unsupported keyword or starred arguments on ${attr_node.attr}', '')
+		}
 		if member := t.renamed_static_member(attr_node) {
 			return '${member}(${vargs.join(', ')})'
 		}
@@ -13212,21 +13217,28 @@ fn (mut t VTranspiler) visit_call_at(original Call, permit WideSink, permit_type
 		}
 		match method {
 			'strip', 'lstrip', 'rstrip' {
-				if node.args.len > 1 || node.keywords.len != 0 || node.args.any(it is Starred) {
-					return t.unsupported_site('string_trim_arguments', 'string trimming accepts one optional positional character set', '')
+				if node.keywords.len > 0 || node.args.any(it is Starred) {
+					return t.unsupported_site('string_trim_arguments', 'unsupported keyword or starred arguments on ${method}', '')
 				}
-				side := match method {
-					'lstrip' { 'trim_left' }
-					'rstrip' { 'trim_right' }
-					else { 'trim' }
+				// Only a proven `string` is trimmed here: any other receiver (a class
+				// defining its own `strip`) keeps its method call below.
+				if t.is_text(attr_node.value) {
+					if node.args.len > 1 {
+						return t.unsupported_site('string_trim_arguments', 'string trimming accepts one optional positional character set', '')
+					}
+					side := match method {
+						'lstrip' { 'trim_left' }
+						'rstrip' { 'trim_right' }
+						else { 'trim' }
+					}
+					arg := node.args[0] or { Expr(Constant{ value: NoneValue{} }) }
+					cutset := if arg is Constant && arg.value is NoneValue {
+						python_whitespace_cutset
+					} else {
+						vargs[0]
+					}
+					return '${obj}.${side}(${cutset})'
 				}
-				arg := node.args[0] or { Expr(Constant{ value: NoneValue{} }) }
-				cutset := if arg is Constant && arg.value is NoneValue {
-					python_whitespace_cutset
-				} else {
-					vargs[0]
-				}
-				return '${obj}.${side}(${cutset})'
 			}
 			'find' {
 				if vargs.len > 0 {
@@ -14837,8 +14849,21 @@ fn (mut t VTranspiler) emit_string_index(value string, index Expr, catchable boo
 	return '(${helper}(${value}, ${numeric_offset}, none) or { panic(err) })'
 }
 
+// is_text says whether V holds a string here. A conditional does when both branches do. One of them may be a
+// `str | None` that was checked before, which V narrows to a string while its declared type stays `?string`.
+fn (mut t VTranspiler) is_text(expr Expr) bool {
+	if expr is IfExp {
+		return t.is_text(*expr.body) && t.is_text(*expr.orelse)
+	}
+	return t.emitted_type(expr) in ['string', '?string']
+}
+
 // emitted_type is the V type py2v declared for a container, struct fields included.
 fn (mut t VTranspiler) emitted_type(container Expr) string {
+	// An f-string remains a string in either branch of a conditional.
+	if container is JoinedStr {
+		return 'string'
+	}
 	if container is IfExp {
 		body_type := t.emitted_type(*container.body)
 		orelse_type := t.emitted_type(*container.orelse)
