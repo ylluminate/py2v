@@ -214,6 +214,7 @@ sqlite_row_comprehension	needs-sqlite	V cannot link thirdparty/sqlite.	windows
 sqlite_row_unpack	needs-sqlite	V cannot link thirdparty/sqlite.	windows
 sqlite_runtime	needs-sqlite	V cannot link thirdparty/sqlite.	windows
 sqlite_untyped_handles	needs-sqlite	V cannot link thirdparty/sqlite.	windows
+starred_list_refuse	does-not-compile	unknown function: py2v_unsupported_starred_list_element
 std_decl_maxsize_stored	does-not-compile	undefined variable: `sys` (sys.maxsize is inlined only in comparisons: py2v arithmetic on a stored wide value wraps)
 std_decl_sys_before_import	does-not-compile	undefined ident: `sys` (read before its import; CPython raises NameError)
 stdio	does-not-compile	undefined ident: `sys`

@@ -14833,6 +14833,9 @@ pub fn (mut t VTranspiler) visit_list(node List) string {
 			}
 			return t.concatenation(items, operands, parts)
 		}
+		if reason := t.starred_list_refusal(node) {
+			return t.unsupported_site('starred_list_element', reason, '')
+		}
 		if parts.len > 1 {
 			// One literal evaluates the parts left to right; V checks its elements only outside
 			// a generic call (hence the clone), so mixed parts stop in the checker.
@@ -14860,6 +14863,28 @@ pub fn (mut t VTranspiler) visit_list(node List) string {
 	}
 	lines << ']'
 	return lines.join('\n')
+}
+
+// starred_list_refusal is why a starred display of no proven item type is no one V array: a
+// starred str unpacks its characters, and items of two known scalar types make a mixed list.
+fn (mut t VTranspiler) starred_list_refusal(node List) ?string {
+	mut seen := ''
+	for e in node.elts {
+		mut typ := t.infer_expr_type(if e is Starred { *e.value } else { e })
+		if e is Starred {
+			if typ == 'string' {
+				return 'a starred str unpacks into a list of its characters'
+			}
+			typ = if typ.starts_with('[') { typ.all_after(']') } else { '' }
+		}
+		if typ != '' && typ !in ['array', '[]', 'Any'] {
+			if seen != '' && typ != seen {
+				return 'a list of ${seen} and ${typ} items holds mixed Python types'
+			}
+			seen = typ
+		}
+	}
+	return none
 }
 
 // visit_tuple (same as List in V)
