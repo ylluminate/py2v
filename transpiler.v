@@ -2382,6 +2382,25 @@ fn (mut t VTranspiler) runtime_helper_declaration(kind string) string {
 				'\tq := pyrt.floordiv(left, right) or { panic(err) }\n' +
 				'\tr := pyrt.mod(left, right) or { panic(err) }\n\treturn [${values}]\n}'
 		}
+		'set_union', 'set_symmetric_difference' {
+			is_union := kind == 'set_union'
+			start := if is_union { 'a.clone()' } else { 'a.filter(it !in b)' }
+			test := if is_union { 'x !in out' } else { 'x !in a && x !in out' }
+			'fn ${name}[T](a []T, b []T) []T {\n\tmut out := ${start}\n\tfor x in b {\n' +
+				'\t\tif ${test} {\n\t\t\tout << x\n\t\t}\n\t}\n\treturn out\n}'
+		}
+		'set_intersection', 'set_difference' {
+			op := if kind == 'set_intersection' { 'in' } else { '!in' }
+			'fn ${name}[T](a []T, b []T) []T {\n\treturn a.filter(it ${op} b)\n}'
+		}
+		'set_issubset', 'set_issuperset', 'set_isdisjoint' {
+			body := match kind {
+				'set_issubset' { 'a.all(it in b)' }
+				'set_issuperset' { 'b.all(it in a)' }
+				else { '!a.any(it in b)' }
+			}
+			'fn ${name}[T](a []T, b []T) bool {\n\treturn ${body}\n}'
+		}
 		'append_method' {
 			'fn ${name}[T](mut items []T) fn (T) {\n' +
 				'\treturn fn [mut items] [T](value T) { items << value }\n}'
@@ -12243,6 +12262,11 @@ const runtime_dispatched_methods = ['get', 'items', 'keys', 'values', 'setdefaul
 	'discard', 'strip', 'lstrip', 'rstrip', 'lower', 'upper', 'title', 'split', 'splitlines',
 	'startswith', 'endswith', 'replace', 'find', 'encode', 'decode', 'isdigit']!
 
+// set_algebra_methods are the set methods a generated helper computes on the deduplicated
+// V array that stands for a set; the frontend tags each call it proves is on a set.
+const set_algebra_methods = ['union', 'intersection', 'difference', 'symmetric_difference', 'issubset',
+	'issuperset', 'isdisjoint']!
+
 // without_opt takes the `.opt()` that ends the text of a runtime call giving a
 // `pyrt.Maybe`, so that the error handling of the call itself can be rewritten.
 fn without_opt(code string) (string, bool) {
@@ -13110,6 +13134,13 @@ fn (mut t VTranspiler) visit_call_at(original Call, permit WideSink, permit_type
 				return 'pyrt.remove_value(mut ${obj}, ${needle}) or { pyrt.fail(err) }'
 			}
 			return "pyrt.to_int(pyrt.call_method(pyrt.box(${obj}), '${method}', [${needle}]) or { pyrt.fail(err) })"
+		}
+		if method in set_algebra_methods && node.api == '__py2v__.set_${method}' {
+			if node.keywords.len > 0 || node.args.any(it is Starred) || vargs.len != 1 {
+				return t.unsupported_site('set_algebra_arguments', 'set.${method} supports one positional array or set argument',
+					'')
+			}
+			return '${t.runtime_helper('set_${method}')}(${obj}, ${vargs[0]})'
 		}
 		match method {
 			'strip', 'lstrip', 'rstrip' {
@@ -17976,6 +18007,13 @@ fn (mut t VTranspiler) infer_expr_type(expr Expr) string {
 			if sig := t.resolve_generator_signature(*gen_call.func) {
 				return '[]${sig.yield_type}'
 			}
+		}
+		if call.func is Attribute && call.func.attr in set_algebra_methods
+			&& call.api == '__py2v__.set_${call.func.attr}' {
+			if call.func.attr in ['issubset', 'issuperset', 'isdisjoint'] {
+				return 'bool'
+			}
+			return t.infer_expr_type(call.func.value)
 		}
 	}
 	if t.has_u64_bits(expr) {

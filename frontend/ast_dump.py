@@ -5771,6 +5771,9 @@ def _truth_kind(node: ast.expr, facts: infer.TypeFacts) -> str:
     declare (inference's assumed layer)."""
     if getattr(node, "_api", "") == "__py2v__.enum_name":
         return "str"
+    if getattr(node, "_api", "") in ("__py2v__.set_union", "__py2v__.set_intersection",
+                                     "__py2v__.set_difference", "__py2v__.set_symmetric_difference"):
+        return "set"
     type_id = getattr(node, "_assumed", None)
     if type_id is None:
         type_id = getattr(node, "_type", None)
@@ -9159,6 +9162,14 @@ def _lower_dynamic_values(tree: ast.Module, table: Optional[symbols.SymbolTable]
                 if (node.func.id == "float" and len(node.args) == 1 and not node.keywords
                         and _is_float_text(node.args[0])):
                     node._api = "__py2v__.float_text"
+            if (isinstance(node.func, ast.Attribute) and node.func.attr in (
+                    "union", "intersection", "difference", "symmetric_difference",
+                    "issubset", "issuperset", "isdisjoint")
+                    and not getattr(node, "_api", "") and not dynamic(node.func.value)
+                    and not getattr(node.func.value, "_ref_vtype", "")
+                    and _truth_kind(node.func.value, facts) == "set"):
+                # A set is a deduplicated V array; a generated helper does its algebra.
+                node._api = f"__py2v__.set_{node.func.attr}"
             mark_integer_key_max(node)
             if is_native_list_index and isinstance(node.func, ast.Attribute):
                 return native_call("native_list_index", [node.func.value, node.args[0]], node, "int")
