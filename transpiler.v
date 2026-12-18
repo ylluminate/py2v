@@ -13548,13 +13548,27 @@ fn (mut t VTranspiler) visit_call_at(original Call, permit WideSink, permit_type
 				}
 				return '${obj}.expand_tabs(8)'
 			}
-			'encode' {
-				// Python bytes; ignore encoding arg — return []u8
-				return '${obj}.bytes()'
-			}
-			'decode' {
-				// bytes to str; the encoding argument is ignored (UTF-8 bytes are kept)
-				return '${obj}.bytestr()'
+			'encode', 'decode' {
+				if node.keywords.len > 0 || node.args.any(it is Starred) {
+					return t.unsupported_site('codec_arguments', 'unsupported keyword or starred arguments on ${method}',
+						'')
+				}
+				// Only `str.encode` and `bytes.decode` become `.bytes()`/`.bytestr()` (UTF-8
+				// bytes are kept, the codec arguments ignored); a user class keeps its method.
+				recv := t.emitted_type(attr_node.value)
+				own := if method == 'encode' {
+					recv == 'string'
+				} else {
+					recv in ['[]u8', 'bytes'] || (attr_node.value is Constant
+						&& attr_node.value.value is BytesValue)
+				}
+				if own {
+					if node.args.len > 2 {
+						return t.unsupported_site('codec_arguments', '${method} accepts at most two positional arguments',
+							'')
+					}
+					return if method == 'encode' { '${obj}.bytes()' } else { '${obj}.bytestr()' }
+				}
 			}
 			'zfill' {
 				if vargs.len == 1 && node.keywords.len == 0 {
