@@ -2622,6 +2622,14 @@ fn (mut t VTranspiler) runtime_helper_declaration(kind string) string {
 				"\t\treturn '-0b' + strconv.format_uint(u64(-(n + 1)) + 1, 2)\n" + '\t}\n' +
 				"\treturn '0b' + strconv.format_int(n, 2)\n" + '}'
 		}
+		'hex', 'oct' {
+			// Python's hex() and oct(): the sign comes before the prefix. `u64(0) - u64(n)` is
+			// the magnitude of every negative n, min_i64 included, where `-n` would overflow.
+			base, prefix := if kind == 'hex' { 16, '0x' } else { 8, '0o' }
+			'fn ${name}(n i64) string {\n\tif n < 0 {\n' +
+				"\t\treturn '-${prefix}' + strconv.format_uint(u64(0) - u64(n), ${base})\n\t}\n" +
+				"\treturn '${prefix}' + strconv.format_uint(u64(n), ${base})\n}"
+		}
 		'distinct' {
 			// A Python set as an array: each value once, in order of first occurrence.
 			'fn ${name}[T](a []T) []T {\n' + '\tmut b := []T{cap: a.len}\n' + '\tfor v in a {\n' +
@@ -4001,6 +4009,7 @@ enum WideSink {
 	decimal_text
 	binary_text
 	hexadecimal_text
+	octal_text
 	bit_measure
 }
 
@@ -4014,7 +4023,7 @@ fn wide_sink_allowed(sink WideSink, typ string, unbounded bool) bool {
 		.unapproved { false }
 		.scalar_storage, .scalar_argument, .scalar_return { typ == 'u64' }
 		.bounded_bits, .integer_comparison, .decimal_text, .binary_text, .hexadecimal_text,
-		.bit_measure {
+		.octal_text, .bit_measure {
 			true
 		}
 	}
@@ -4162,6 +4171,7 @@ fn (t VTranspiler) wide_call_argument(node Call, fname string, param_type string
 		'str' { WideSink.decimal_text }
 		'bin' { WideSink.binary_text }
 		'hex' { WideSink.hexadecimal_text }
+		'oct' { WideSink.octal_text }
 		else { WideSink.unapproved }
 	}
 }
@@ -18001,7 +18011,7 @@ fn (mut t VTranspiler) infer_expr_type(expr Expr) string {
 				fn_name := (expr.func as Name).id
 				// Check built-in function return types first
 				match fn_name {
-					'str', 'bin' { return 'string' }
+					'str', 'bin', 'hex', 'oct' { return 'string' }
 					'int' { return 'int' }
 					'float' { return 'f64' }
 					'bool' { return 'bool' }
