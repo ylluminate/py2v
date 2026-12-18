@@ -13600,14 +13600,24 @@ fn (mut t VTranspiler) visit_call_at(original Call, permit WideSink, permit_type
 				return obj
 			}
 			'extend' {
-				// only a statement can hold the temporary push_items declares
-				if vargs.len > 0 && node.loc.str() == t.statement_call {
-					return t.push_items(obj, vargs[0])
+				if node.keywords.len > 0 || node.args.any(it is Starred) {
+					return t.unsupported_site('extend_arguments', 'unsupported keyword or starred arguments on extend',
+						'')
 				}
-				if vargs.len > 0 {
+				// A list takes one iterable; a class of the program keeps its own `extend`.
+				recv_type := t.emitted_type(attr_node.value)
+				is_list := recv_type.starts_with('[]') || attr_node.value is List
+				if is_list && vargs.len != 1 {
+					return t.unsupported_site('extend_arguments', 'list.extend takes exactly one positional argument',
+						'')
+				}
+				if is_list || (vargs.len == 1 && recv_type.trim_left('&') !in t.known_classes) {
+					// only a statement can hold the temporary push_items declares
+					if node.loc.str() == t.statement_call {
+						return t.push_items(obj, vargs[0])
+					}
 					return '${obj} << ${vargs[0]}'
 				}
-				return obj
 			}
 			'index' {
 				if t.infer_expr_type(attr_node.value) in t.known_classes {
