@@ -1479,6 +1479,25 @@ fn (mut t VTranspiler) integer_helper_declaration(kind string, name string) stri
 				"\tif value < 0 { panic('ValueError: factorial() not defined for negative values') }\n" +
 				"\tif value > 20 { ${failure}(site, 'factorial') }\n\treturn int(math.factoriali(value))\n}"
 		}
+		// Each partial product C(n - r + i, i) is exact and at most the result.
+		'integer_comb' {
+			mul := t.runtime_helper_name('integer_mul')
+			return 'fn ${name}(n int, k int, site string) int {\n' +
+				"\tif n < 0 { panic('ValueError: n must be a non-negative integer') }\n" +
+				"\tif k < 0 { panic('ValueError: k must be a non-negative integer') }\n" +
+				'\tif k > n { return 0 }\n\tr := if k > n - k { n - k } else { k }\n' +
+				'\tmut result := 1\n\tfor i in 1 .. r + 1 {\n\t\tmut g := result\n\t\tmut d := i\n\t\tfor d != 0 { g, d = d, g % d }\n' +
+				"\t\tresult = ${mul}(result / g, (n - r + i) / (i / g), site, 'comb')\n\t}\n\treturn result\n}"
+		}
+		'integer_perm' {
+			mul := t.runtime_helper_name('integer_mul')
+			return 'fn ${name}(n int, k ?int, site string) int {\n' +
+				"\tif n < 0 && k == none { panic('ValueError: factorial() not defined for negative values') }\n" +
+				"\tcount := k or { n }\n\tif n < 0 { panic('ValueError: n must be a non-negative integer') }\n" +
+				"\tif count < 0 { panic('ValueError: k must be a non-negative integer') }\n" +
+				'\tif count > n { return 0 }\n\tmut result := 1\n' +
+				"\tfor i in 0 .. count { result = ${mul}(result, n - i, site, 'perm') }\n\treturn result\n}"
+		}
 		'integer_isqrt' {
 			return 'fn ${name}(value int) int {\n' + r"
 	if value < 0 { panic('ValueError: isqrt() argument must be nonnegative') }
@@ -3388,6 +3407,7 @@ fn (mut t VTranspiler) native_integer_binary(op string, left Expr, right Expr, a
 	recurrence := (augmented && t.loop_breaks.len > 0)
 		|| reads_integer_update(left, t.integer_update_names)
 		|| reads_integer_update(right, t.integer_update_names)
+		|| t.reads_comb_or_perm(left) || t.reads_comb_or_perm(right)
 	// An item of a comprehension over a recurrence grows with it. Its V type is the one V
 	// gives the list, which can be i64 or u8 where py2v infers int, so a generic helper, which
 	// keeps that type, checks the addition, on the element's arithmetic spine only. V's `+`
@@ -10156,6 +10176,9 @@ pub fn (mut t VTranspiler) visit_import_from(node ImportFrom) string {
 		t.seed_imported_classes(module_name)
 		return ''
 	}
+	if module_name == 'math' && node.names.len > 0 && node.names.all(it.name in ['comb', 'perm']) {
+		return ''
+	}
 	return t.map_python_import(module_name)
 }
 
@@ -10527,6 +10550,9 @@ pub fn (mut t VTranspiler) visit_name(node Name) string {
 	// which visit_call maps to V's rand module.
 	if node.math_member.starts_with('random.') {
 		return node.math_member
+	}
+	if node.math_member in ['comb', 'perm'] {
+		return 'math.${node.math_member}'
 	}
 	if v_name := math_member_names[node.math_member] {
 		t.add_using('math')
@@ -12263,6 +12289,30 @@ pub fn (mut t VTranspiler) visit_call(original Call) string {
 	return t.visit_expr(original)
 }
 
+// math_comb_or_perm reports 'comb' or 'perm' only for genuine math.comb / math.perm calls.
+fn (t VTranspiler) math_comb_or_perm(call Call) string {
+	if call.func is Name && call.func.math_member in ['comb', 'perm'] {
+		return call.func.math_member
+	}
+	if call.func is Attribute && call.func.attr in ['comb', 'perm'] && call.func.value is Name {
+		mod := (call.func.value as Name).id
+		if t.is_known_module_receiver(mod) && (mod == 'math' || t.module_aliases[mod] == 'math') {
+			return call.func.attr
+		}
+	}
+	return ''
+}
+
+fn (t VTranspiler) reads_comb_or_perm(expr Expr) bool {
+	return match expr {
+		Call { t.math_comb_or_perm(expr) != '' }
+		BinOp { t.reads_comb_or_perm(*expr.left) || t.reads_comb_or_perm(*expr.right) }
+		UnaryOp { t.reads_comb_or_perm(*expr.operand) }
+		IfExp { t.reads_comb_or_perm(*expr.body) || t.reads_comb_or_perm(*expr.orelse) }
+		else { false }
+	}
+}
+
 fn (mut t VTranspiler) visit_call_at(original Call, permit WideSink, permit_type string) string {
 	if original.loc.bool_text == 'tuple_empty' {
 		return '[]int{}'
@@ -12282,6 +12332,27 @@ fn (mut t VTranspiler) visit_call_at(original Call, permit WideSink, permit_type
 	}
 	if original.api.starts_with('__py2v__.math_') {
 		return t.visit_stdlib_math(original)
+	}
+	// `math.comb` and `math.perm` keep Python's exact result or report the overflow.
+	comb_perm_kind := t.math_comb_or_perm(original)
+	if comb_perm_kind != '' {
+		if original.keywords.len > 0 || original.args.any(it is Starred)
+			|| !(original.args.len == 2 || (comb_perm_kind == 'perm' && original.args.len == 1)) {
+			return t.unsupported_site('math_call_arguments', 'math.${comb_perm_kind} needs positional integer arguments', '')
+		}
+		vargs := original.args.map(t.visit_expr(it))
+		t.require_integer_helper('mul')
+		site := t.integer_site(original.loc)
+		if comb_perm_kind == 'comb' {
+			return '${t.runtime_helper('integer_comb')}(${vargs[0]}, ${vargs[1]}, ${site})'
+		}
+		k := if original.args.len == 1
+			|| (original.args[1] is Constant && (original.args[1] as Constant).value is NoneValue) {
+			'none'
+		} else {
+			vargs[1]
+		}
+		return '${t.runtime_helper('integer_perm')}(${vargs[0]}, ${k}, ${site})'
 	}
 	if original.api.starts_with(itertools_api) {
 		return t.visit_itertools_call(original)
@@ -18007,6 +18078,9 @@ fn (mut t VTranspiler) infer_expr_type(expr Expr) string {
 					return '[]u8'
 				}
 				// fallthrough for other annotations
+			}
+			if t.math_comb_or_perm(expr) != '' {
+				return 'int'
 			}
 			// Check known function return types
 			if expr.func is Name {

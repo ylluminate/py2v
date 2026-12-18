@@ -69,6 +69,8 @@ pub const math_member_names = {
 	'gcd':       'math.gcd'
 	'isqrt':     'math.isqrt'
 	'factorial': 'math.factorial'
+	'comb':      'math.comb'
+	'perm':      'math.perm'
 }
 
 // V container type mapping
