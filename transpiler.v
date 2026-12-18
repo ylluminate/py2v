@@ -13057,7 +13057,14 @@ fn (mut t VTranspiler) visit_call_at(original Call, permit WideSink, permit_type
 				return '${obj}.split(" ")'
 			}
 			'join' {
-				if vargs.len > 0 {
+				if node.keywords.len > 0 || node.args.any(it is Starred) {
+					return t.unsupported_site('join_arguments', 'unsupported keyword or starred arguments on join', '')
+				}
+				// Only a string receiver is str.join; a user class keeps its own join method.
+				if t.emitted_type(attr_node.value) == 'string' {
+					if node.args.len != 1 {
+						return t.unsupported_site('join_arguments', 'str.join takes exactly one positional iterable', '')
+					}
 					arg_type := t.infer_expr_type(node.args[0])
 					if arg_type == 'Any' {
 						// a value of unknown type: the runtime joins what it holds
@@ -13066,7 +13073,6 @@ fn (mut t VTranspiler) visit_call_at(original Call, permit WideSink, permit_type
 					}
 					return '${as_receiver(vargs[0])}.join(${obj})'
 				}
-				return obj
 			}
 			'upper' {
 				return '${obj}.to_upper()'
@@ -14493,6 +14499,40 @@ fn (mut t VTranspiler) emitted_type(container Expr) string {
 			(t.class_field_types[owner][container.attr] or { return '' })[1]
 		}
 		Subscript { t.emitted_type(container.value).all_after(']') }
+		IfExp {
+			body_t := t.emitted_type(*container.body)
+			if body_t != '' && body_t == t.emitted_type(*container.orelse) {
+				body_t
+			} else {
+				''
+			}
+		}
+		JoinedStr { 'string' }
+		NamedExpr { t.emitted_type(*container.value) }
+		BinOp {
+			if container.op is Add && t.emitted_type(*container.left) == 'string'
+				&& t.emitted_type(*container.right) == 'string' {
+				'string'
+			} else {
+				''
+			}
+		}
+		Call {
+			if container.func is Attribute {
+				owner := t.emitted_type(container.func.value)
+				if owner == 'string' && container.func.attr in ['strip', 'lstrip', 'rstrip',
+					'lower', 'upper', 'replace', 'title', 'capitalize', 'swapcase', 'casefold',
+					'zfill', 'center', 'ljust', 'rjust', 'join', 'format'] {
+					'string'
+				} else if owner != '' {
+					t.func_return_types['${owner.trim_left('?&')}.${container.func.attr}']
+				} else {
+					''
+				}
+			} else {
+				''
+			}
+		}
 		Name {
 			made := t.module_dicts[container.id] or { return '' }
 			if made is Dict { t.infer_expr_type(made) } else { t.annotation_typename(made) }
