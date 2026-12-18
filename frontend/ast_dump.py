@@ -366,17 +366,19 @@ class ScopeTracker(ast.NodeVisitor):
         if (isinstance(node.func, ast.Attribute) and node.func.attr in _MUTATING_METHODS
                 and getattr(node.func.value, "_ref_items", False)):
             self._check_subscript_assign(node.func.value)
+        # Lowering tagged `s.update(t)` on a proven set, which changes `s` in place.
+        set_update = getattr(node, "_api", "") == "__py2v__.set_update" and bool(node.args)
         # A method of a class in this file that changes its object changes the caller's
         # variable too: `c.add(1)` needs `mut c` as `c.total += 1` does.
         if (isinstance(node.func, ast.Attribute)
-                and (node.func.attr in _MUTATING_METHODS
+                and (node.func.attr in _MUTATING_METHODS or set_update
                      or node.func.attr in self.mutating_methods)
                 and isinstance(node.func.value, ast.Name)):
             self.mutable.add(node.func.value.id)
             self._record_assign(node.func.value.id, node)
         # `self.items.append(x)` and `self.items.pop()` change self through its field.
         elif (isinstance(node.func, ast.Attribute)
-                and (node.func.attr in _MUTATING_METHODS or node.func.attr == 'pop')
+                and (node.func.attr in _MUTATING_METHODS or node.func.attr == 'pop' or set_update)
                 and isinstance(node.func.value, ast.Attribute)
                 and isinstance(node.func.value.value, ast.Name)
                 and node.func.value.value.id == 'self'):
@@ -384,7 +386,7 @@ class ScopeTracker(ast.NodeVisitor):
             self._record_assign('self', node)
         # `groups[key].append(x)` changes `groups` through its element.
         elif (isinstance(node.func, ast.Attribute)
-                and node.func.attr in _MUTATING_METHODS
+                and (node.func.attr in _MUTATING_METHODS or set_update)
                 and isinstance(node.func.value, ast.Subscript)):
             root = node.func.value
             while isinstance(root, ast.Subscript):
@@ -7976,6 +7978,11 @@ def _lower_dynamic_values(tree: ast.Module, table: Optional[symbols.SymbolTable]
 
     has_star_import = any(scope.has_star_import for scope in table.scopes)
 
+    def element_type(node: ast.expr) -> Optional[int]:
+        type_id = getattr(node, "_assumed", None)
+        type_id = getattr(node, "_type", None) if type_id is None else type_id
+        return None if type_id is None else facts.types[type_id].get("elem")
+
     def mark_integer_key_max(node: ast.Call) -> None:
         # Keep the native list and use a non-capturing integer member selector.
         if (has_star_import or not isinstance(node.func, ast.Name) or node.func.id != "max"
@@ -9159,6 +9166,16 @@ def _lower_dynamic_values(tree: ast.Module, table: Optional[symbols.SymbolTable]
                 if (node.func.id == "float" and len(node.args) == 1 and not node.keywords
                         and _is_float_text(node.args[0])):
                     node._api = "__py2v__.float_text"
+            # `s.update(t)` on a set held as a deduplicated V array merges it in place when
+            # `t` is one set or list of the same elements; the backend refuses any other.
+            if (isinstance(node.func, ast.Attribute) and node.func.attr == "update"
+                    and not getattr(node, "_api", "") and not dynamic(node.func.value)
+                    and not getattr(node.func.value, "_ref_vtype", "")
+                    and _truth_kind(node.func.value, facts) == "set"):
+                same = (len(node.args) == 1 and not node.keywords
+                        and _truth_kind(node.args[0], facts) in ("set", "frozenset", "list")
+                        and element_type(node.args[0]) == element_type(node.func.value))
+                node._api = "__py2v__.set_update" + ("" if same or not node.args else "_unproven")
             mark_integer_key_max(node)
             if is_native_list_index and isinstance(node.func, ast.Attribute):
                 return native_call("native_list_index", [node.func.value, node.args[0]], node, "int")

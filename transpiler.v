@@ -2627,6 +2627,11 @@ fn (mut t VTranspiler) runtime_helper_declaration(kind string) string {
 			'fn ${name}[T](a []T) []T {\n' + '\tmut b := []T{cap: a.len}\n' + '\tfor v in a {\n' +
 				'\t\tif v !in b {\n' + '\t\t\tb << v\n' + '\t\t}\n' + '\t}\n' + '\treturn b\n' + '}'
 		}
+		'set_update' {
+			// Python's `set.update` on a set held as a deduplicated array.
+			'fn ${name}[T](mut items []T, other []T) {\n\tfor x in other {\n\t\tif x !in items {\n' +
+				'\t\t\titems << x\n\t\t}\n\t}\n}'
+		}
 		'some' {
 			// The object of an optional reference; Python's AttributeError when it is None.
 			'fn ${name}[T](value ?&T, attr string) &T {\n\treturn value or {\n\t\tflush_stdout()\n' +
@@ -13012,6 +13017,31 @@ fn (mut t VTranspiler) visit_call_at(original Call, permit WideSink, permit_type
 		}
 		if node.api == '__py2v__.string_search' {
 			return t.visit_string_search(node, method, obj, vargs)
+		}
+		// The frontend proved the argument's elements are the set's; V types agree when known.
+		if node.api.starts_with('__py2v__.set_update') {
+			if node.keywords.len > 0 || node.args.any(it is Starred) {
+				return t.unsupported_site('set_update_arguments', 'unsupported keyword or starred arguments on set.update', '')
+			}
+			recv := *attr_node.value
+			if vargs.len == 0 && node.loc.str() == t.statement_call {
+				if recv is Name || (recv is Attribute && recv.value is Name) {
+					return ''
+				}
+				if recv is Attribute || (recv is Subscript && recv.value is Name) {
+					return '_ = ${obj}'
+				}
+			}
+			types := [t.emitted_type(recv), t.emitted_type(node.args[0] or { recv })].filter(it != '')
+			if node.api == '__py2v__.set_update' && vargs.len == 1
+				&& (recv is Name || recv is Attribute || recv is Subscript)
+				&& types.all(it == types[0] && it.starts_with('[]')) {
+				if recv is Name {
+					t.extra_mut_vars[recv.id] = true
+				}
+				return '${t.runtime_helper('set_update')}(mut ${obj}, ${vargs[0]})'
+			}
+			return t.unsupported_site('set_update_arguments', 'set.update supports one array or set argument on an assignable set', '')
 		}
 		if method in ['count', 'index', 'remove'] && attr_node.value is Name && vargs.len == 1
 			&& t.comparison_type(attr_node.value) in ['[]Any', '[]pyrt.Value']
