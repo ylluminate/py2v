@@ -2355,6 +2355,9 @@ fn (mut t VTranspiler) runtime_helper_declaration(kind string) string {
 			'fn ${name}[K, T](mut items map[K]T, key K) T {\n' +
 				'\tvalue := items[key]\n\titems.delete(key)\n\treturn value\n}'
 		}
+		'map_get_opt' {
+			'fn ${name}[K, V](m map[K]V, key K) ?V {\n\tif key in m {\n\t\treturn m[key]\n\t}\n\treturn none\n}'
+		}
 		'isinstance_empty' {
 			'fn ${name}[T](value T) bool {\n\t_ = value\n\treturn false\n}'
 		}
@@ -12900,6 +12903,10 @@ fn (mut t VTranspiler) visit_call_at(original Call, permit WideSink, permit_type
 	// Handle string/list methods that need translation
 	if node.func is Attribute {
 		attr_node := node.func as Attribute
+		if attr_node.attr == 'get' && (node.keywords.len > 0 || node.args.any(it is Starred)) {
+			return t.unsupported_site('dict_get_arguments', 'unsupported keyword or starred arguments on get',
+				'')
+		}
 		if member := t.renamed_static_member(attr_node) {
 			return '${member}(${vargs.join(', ')})'
 		}
@@ -13801,13 +13808,22 @@ fn (mut t VTranspiler) visit_call_at(original Call, permit WideSink, permit_type
 				}
 			}
 			'get' {
-				if t.is_map_expr(attr_node.value) {
-					if vargs.len >= 2 {
+				// Keywords still here were not bound to a signature; V would take them positionally.
+				if node.keywords.len > 0 || node.args.any(it is Starred) {
+					return t.unsupported_site('dict_get_arguments', 'unsupported keyword or starred arguments on get', '')
+				}
+				if t.is_map_expr(attr_node.value) || t.emitted_type(attr_node.value).starts_with('map[') {
+					if vargs.len == 0 || vargs.len > 2 {
+						return t.unsupported_site('dict_get_arguments', 'dict.get accepts one or two positional arguments', '')
+					}
+					// A missing key gives Python's None, so V reads `?V`; `or { none }` is not a V value.
+					if t.optional_map_get(node) {
+						return '${t.runtime_helper('map_get_opt')}(${obj}, ${vargs[0]})'
+					}
+					if vargs.len == 2 {
 						return '${obj}[${vargs[0]}] or { ${vargs[1]} }'
 					}
-					if vargs.len == 1 {
-						return '${obj}[${vargs[0]}] or { none }'
-					}
+					return '${obj}[${vargs[0]}] or { none }'
 				}
 			}
 			'update' {
@@ -18138,6 +18154,9 @@ fn (mut t VTranspiler) infer_expr_type(expr Expr) string {
 			}
 			// Method call: check .str() returns string, .len returns int, etc.
 			if expr.func is Attribute {
+				if t.optional_map_get(expr) {
+					return '?' + t.emitted_type((expr.func as Attribute).value).all_after(']')
+				}
 				attr := (expr.func as Attribute).attr
 				if attr in ['bit_length', 'bit_count'] && expr.args.len == 0
 					&& expr.keywords.len == 0
@@ -18461,6 +18480,19 @@ pub fn (mut t VTranspiler) is_map_expr(expr Expr) bool {
 		return typ.starts_with('map[')
 	}
 	return false
+}
+
+// optional_map_get reports `d.get(key)` or `d.get(key, None)` on a typed map, which gives `?V`.
+fn (mut t VTranspiler) optional_map_get(node Call) bool {
+	if node.func !is Attribute || node.keywords.len > 0 || node.args.any(it is Starred) {
+		return false
+	}
+	attr := node.func as Attribute
+	emitted := t.emitted_type(attr.value)
+	return attr.attr == 'get' && emitted.starts_with('map[')
+		&& !emitted.all_after(']').starts_with('?') && (node.args.len == 1
+		|| (node.args.len == 2 && node.args[1] is Constant
+		&& (node.args[1] as Constant).value is NoneValue))
 }
 
 // is_known_module_receiver reports whether a name refers to an imported module
