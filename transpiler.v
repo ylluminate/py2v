@@ -13008,6 +13008,11 @@ fn (mut t VTranspiler) visit_call_at(original Call, permit WideSink, permit_type
 			return t.unsupported_site('string_trim_arguments',
 				'unsupported keyword or starred arguments on ${attr_node.attr}', '')
 		}
+		if attr_node.attr in ['upper', 'lower']
+			&& (node.keywords.len > 0 || node.args.any(it is Starred)) {
+			return t.unsupported_site('string_case_arguments',
+				'unsupported keyword or starred arguments on ${attr_node.attr}', '')
+		}
 		if member := t.renamed_static_member(attr_node) {
 			return '${member}(${vargs.join(', ')})'
 		}
@@ -13293,11 +13298,22 @@ fn (mut t VTranspiler) visit_call_at(original Call, permit WideSink, permit_type
 				}
 				return obj
 			}
-			'upper' {
-				return '${obj}.to_upper()'
-			}
-			'lower' {
-				return '${obj}.to_lower()'
+			'upper', 'lower' {
+				if node.keywords.len > 0 || node.args.any(it is Starred) {
+					return t.unsupported_site('string_case_arguments', 'unsupported keyword or starred arguments on ${method}',
+						'')
+				}
+				// V maps each rune by its simple case mapping: CPython's result for ASCII and for
+				// one-to-one letters (`é` -> `É`), not for special casings (`ß` -> `SS`, final `ς`).
+				// A `str | None` reaches here narrowed; any other receiver, such as a class defining
+				// `upper(self, n)`, keeps its own call.
+				if t.is_text(attr_node.value) {
+					if vargs.len > 0 {
+						return t.unsupported_site('string_case_arguments',
+							'str.${method} takes no arguments', '')
+					}
+					return '${obj}.to_${method}()'
+				}
 			}
 			'startswith' {
 				if vargs.len > 0 {
