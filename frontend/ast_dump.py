@@ -363,31 +363,39 @@ class ScopeTracker(ast.NodeVisitor):
             'append', 'insert', 'remove', 'extend',
             'sort', 'reverse', 'pop', 'clear',
         }
+        # `s.add(x)` on a set the frontend proved (not a class's own `add`) changes `s`.
+        set_edit = getattr(node, "_api", "") in ("__py2v__.set_add", "__py2v__.set_discard")
         if (isinstance(node.func, ast.Attribute) and node.func.attr in _MUTATING_METHODS
                 and getattr(node.func.value, "_ref_items", False)):
             self._check_subscript_assign(node.func.value)
         # A method of a class in this file that changes its object changes the caller's
         # variable too: `c.add(1)` needs `mut c` as `c.total += 1` does.
         if (isinstance(node.func, ast.Attribute)
-                and (node.func.attr in _MUTATING_METHODS
+                and (node.func.attr in _MUTATING_METHODS or set_edit
                      or node.func.attr in self.mutating_methods)
                 and isinstance(node.func.value, ast.Name)):
             self.mutable.add(node.func.value.id)
             self._record_assign(node.func.value.id, node)
-        # `self.items.append(x)` and `self.items.pop()` change self through its field.
+        # `self.items.append(x)` and `b.tags.add(x)` change the owner through its field.
         elif (isinstance(node.func, ast.Attribute)
-                and (node.func.attr in _MUTATING_METHODS or node.func.attr == 'pop')
-                and isinstance(node.func.value, ast.Attribute)
-                and isinstance(node.func.value.value, ast.Name)
-                and node.func.value.value.id == 'self'):
-            self.mutable.add('self')
-            self._record_assign('self', node)
-        # `groups[key].append(x)` changes `groups` through its element.
+                and (node.func.attr in _MUTATING_METHODS or node.func.attr == 'pop' or set_edit)
+                and isinstance(node.func.value, ast.Attribute)):
+            root = node.func.value
+            if set_edit:
+                while isinstance(root, (ast.Attribute, ast.Subscript)):
+                    root = root.value
+                if isinstance(root, ast.Name):
+                    self.mutable.add(root.id)
+                    self._record_assign(root.id, node)
+            elif isinstance(root.value, ast.Name) and root.value.id == 'self':
+                self.mutable.add('self')
+                self._record_assign('self', node)
+        # `groups[key].append(x)` and `b.groups[key].add(x)` change their owner through its element.
         elif (isinstance(node.func, ast.Attribute)
-                and node.func.attr in _MUTATING_METHODS
+                and (node.func.attr in _MUTATING_METHODS or set_edit)
                 and isinstance(node.func.value, ast.Subscript)):
             root = node.func.value
-            while isinstance(root, ast.Subscript):
+            while isinstance(root, (ast.Attribute, ast.Subscript) if set_edit else ast.Subscript):
                 root = root.value
             if isinstance(root, ast.Attribute) and isinstance(root.value, ast.Name) \
                     and root.value.id == 'self':
@@ -9160,6 +9168,12 @@ def _lower_dynamic_values(tree: ast.Module, table: Optional[symbols.SymbolTable]
                         and _is_float_text(node.args[0])):
                     node._api = "__py2v__.float_text"
             mark_integer_key_max(node)
+            # `s.add(x)` and `s.discard(x)` on a set, which V holds as a deduplicated array.
+            if (isinstance(node.func, ast.Attribute) and node.func.attr in ("add", "discard")
+                    and not getattr(node, "_api", "") and not dynamic(node.func.value)
+                    and not getattr(node.func.value, "_ref_vtype", "")
+                    and _truth_kind(node.func.value, facts) == "set"):
+                node._api = f"__py2v__.set_{node.func.attr}"
             if is_native_list_index and isinstance(node.func, ast.Attribute):
                 return native_call("native_list_index", [node.func.value, node.args[0]], node, "int")
             # Method lowering can change a native optional-string result to Value.

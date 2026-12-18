@@ -1882,6 +1882,12 @@ fn (mut t VTranspiler) runtime_helper_declaration(kind string) string {
 		'text_is_none' {
 			'fn ${name}(value string) bool {\n\t_ = value\n\treturn false\n}'
 		}
+		'set_add' {
+			'fn ${name}[T](mut items []T, value T) {\n\tif value !in items {\n\t\titems << value\n\t}\n}'
+		}
+		'set_discard' {
+			'fn ${name}[T](mut items []T, value T) {\n\tidx := items.index(value)\n\tif idx >= 0 {\n\t\titems.delete(idx)\n\t}\n}'
+		}
 		'slice_step' {
 			'fn ${name}[T](values []T, lower ?int, upper ?int, step int) []T {\n' + r"
 	if step == 0 {
@@ -13087,6 +13093,26 @@ fn (mut t VTranspiler) visit_call_at(original Call, permit WideSink, permit_type
 		}
 		if node.api == '__py2v__.string_search' {
 			return t.visit_string_search(node, method, obj, vargs)
+		}
+		// A set is a deduplicated array: `add` and `discard` edit it in place through a helper.
+		// Another receiver (a class with its own `add`) keeps the method call below.
+		if node.api in ['__py2v__.set_add', '__py2v__.set_discard'] {
+			if node.keywords.len > 0 || node.args.any(it is Starred) {
+				return t.unsupported_site('set_method_arguments', 'unsupported keyword or starred arguments on ${method}', '')
+			}
+			recv := attr_node.value
+			if vargs.len != 1 || (recv !is Name && recv !is Attribute && recv !is Subscript) {
+				return t.unsupported_site('set_method_arguments', 'set.${method} requires one positional argument on an assignable set', '')
+			}
+			typ := t.emitted_type(recv)
+			element := typ.all_after('[]')
+			generic := if typ.starts_with('[]') && element != ''
+				&& element.bytes().all(it.is_alnum() || it in [`_`, `.`]) {
+				'[${element}]'
+			} else {
+				''
+			}
+			return '${t.runtime_helper(node.api.all_after('.'))}${generic}(mut ${obj}, ${vargs[0]})'
 		}
 		if method in ['count', 'index', 'remove'] && attr_node.value is Name && vargs.len == 1
 			&& t.comparison_type(attr_node.value) in ['[]Any', '[]pyrt.Value']
