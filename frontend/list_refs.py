@@ -488,11 +488,18 @@ class Plan:
                 if self.shuffle(node) and node.args:
                     self.mutated.add(self.key(node.args[0]))
                     continue
-                if self.random_member(node) in ('choice', 'choices', 'sample') and node.args:
+                member = self.random_member(node)
+                if member in ('choice', 'choices', 'sample') and node.args:
                     child = self.child(self.key(node.args[0]))
-                    if self.random_member(node) == 'choice':
+                    if member == 'choice':
                         self.union(self.key(node), child)
                     else:
+                        if member == 'sample' and len(node.args) == 2 and not node.keywords:
+                            # A sample is a new list, even when the population is another sample.
+                            self.types[self.key(node)].add('list')
+                            population = self.entry(node.args[0])
+                            if population.get('k') == 'instance' and population.get('name') == 'range':
+                                self.types[child].add('int')
                         self.union(self.child(self.key(node)), child)
                     self.shared.add(child)
                     continue
@@ -1078,12 +1085,15 @@ def lower(tree, chosen, runtime_call):
         def visit_Call(self, node):
             method_ref = isinstance(node.func, ast.Attribute) and ref(node.func.value)
             returns_ref = ref(node)
-            borrows_ref = chosen.random_member(node) in ('shuffle', 'choice', 'choices', 'sample') \
+            member = chosen.random_member(node)
+            borrows_ref = member in ('shuffle', 'choice', 'choices', 'sample') \
                 and node.args and ref(node.args[0])
             self.generic_visit(node)
             if borrows_ref:
                 node.args[0] = items(node.args[0])
-                return wrap(node, node) if returns_ref and chosen.random_member(node) in ('choices', 'sample') else node
+            # A sample can have aliases even when its population is a plain range.
+            if member == 'sample' or borrows_ref:
+                return wrap(node, node) if returns_ref and member in ('choices', 'sample') else node
             if (chosen.reads_set_argument(node)
                     or (isinstance(node.func, ast.Attribute) and node.func.attr == 'join'
                         and chosen.entry(node.func.value).get('k') == 'str')):
@@ -1194,9 +1204,15 @@ def lower(tree, chosen, runtime_call):
             if has_reference and len(node.ops) != 1:
                 raise chosen.unsupported('py2v: chained shared-list comparison is not supported', node)
             if has_reference and len(node.ops) == 1 and isinstance(node.ops[0], (ast.Is, ast.IsNot)):
-                node.left = runtime_call('object_identity', [runtime_call('box', [node.left], node.left)], node)
-                node.comparators = [runtime_call('object_identity', [runtime_call('box', [n], n)], n)
-                                    for n in node.comparators]
+                def identity(value):
+                    # A shared list already exposes the identity used by its boxed value.
+                    if isinstance(value, ast.Name) and ref(value):
+                        method = ast.Attribute(value=value, attr='pyrt_identity', ctx=ast.Load())
+                        return ast.copy_location(ast.Call(func=method, args=[], keywords=[]), value)
+                    return runtime_call('object_identity', [runtime_call('box', [value], value)], value)
+
+                node.left = identity(node.left)
+                node.comparators = [identity(node.comparators[0])]
                 node.ops = [ast.Eq() if isinstance(node.ops[0], ast.Is) else ast.NotEq()]
                 return node
             if has_reference and len(node.ops) == 1 and isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
