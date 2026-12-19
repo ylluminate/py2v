@@ -220,10 +220,10 @@ list_display_starred.v	2
 list_extend_call_result.v	2
 list_field_alias.v	6
 list_forwarded_return.v	3
-list_frozenset_alias.v	4
+list_frozenset_alias.v	3
 list_function_alias.v	5
 list_heterogeneous_alias.v	6
-list_identity_compare.v	6
+list_identity_compare.v	4
 list_mapping_keys.v	3
 list_name_alias.v	2
 list_nested_paths.v	9
@@ -304,6 +304,9 @@ runtime_block_locals.v	4
 runtime_class_annotations.v	3
 runtime_field_types.v	4
 runtime_process_and_hashes.v	5
+sample_again.v	1
+sample_population.v	1
+sample_ref.v	1
 scheduling_refusal.v	2
 shadow_rebind.v	6
 shared_list_default.v	3
