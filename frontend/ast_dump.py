@@ -363,6 +363,8 @@ class ScopeTracker(ast.NodeVisitor):
             'append', 'insert', 'remove', 'extend',
             'sort', 'reverse', 'pop', 'clear',
         }
+        if getattr(node, "_api", "") == "__py2v__.map_setdefault":
+            self._check_subscript_assign(node.func)
         if (isinstance(node.func, ast.Attribute) and node.func.attr in _MUTATING_METHODS
                 and getattr(node.func.value, "_ref_items", False)):
             self._check_subscript_assign(node.func.value)
@@ -9205,6 +9207,10 @@ def _lower_dynamic_values(tree: ast.Module, table: Optional[symbols.SymbolTable]
                 return _runtime_call("box", [call], node)
             is_method = dynamic_method_call(node)
             is_dict_get = any_dict_get(node)
+            if (isinstance(node.func, ast.Attribute) and node.func.attr == "setdefault"
+                    and not getattr(node, "_api", "") and not dynamic(node.func.value)
+                    and _truth_kind(node.func.value, facts) == "dict"):
+                node._api = "__py2v__.map_setdefault"
             is_native_list_index = (
                 isinstance(node.func, ast.Attribute) and node.func.attr == "index"
                 and len(node.args) == 1 and not node.keywords
