@@ -5888,7 +5888,7 @@ pub fn (mut t VTranspiler) visit_class_def(node ClassDef) string {
 				if !stmt.is_generator || !body_has_direct_yield(stmt.body) {
 					continue
 				}
-				returns := if r := stmt.returns { &Expr(r) } else { none }
+				returns := if r := stmt.returns { &r } else { none }
 				mut fd := FunctionDef{
 					is_nested:              stmt.is_nested
 					is_recursive:           stmt.is_recursive
