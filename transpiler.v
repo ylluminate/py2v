@@ -2638,6 +2638,10 @@ fn (mut t VTranspiler) runtime_helper_declaration(kind string) string {
 			}
 			'fn ${name}[K, V](m map[K]V, key K) ${if checked { '!' } else { '' }}${result} {\n\t${body}\n}'
 		}
+		'map_setdefault' {
+			'fn ${name}[K, V](mut items map[K]V, key K, default_val V) V {\n' +
+				'\tif key !in items {\n\t\titems[key] = default_val\n\t}\n\treturn items[key]\n}'
+		}
 		'list_pop', 'list_pop_checked' {
 			// Python's list.pop: an index from the end when negative, IndexError when out of range.
 			fail := if kind == 'list_pop' {
@@ -13013,6 +13017,10 @@ fn (mut t VTranspiler) visit_call_at(original Call, permit WideSink, permit_type
 			return t.unsupported_site('string_case_arguments',
 				'unsupported keyword or starred arguments on ${attr_node.attr}', '')
 		}
+		if attr_node.attr == 'setdefault' && (node.keywords.len > 0 || node.args.any(it is Starred)) {
+			return t.unsupported_site('dict_setdefault_arguments',
+				'unsupported keyword or starred arguments on setdefault', '')
+		}
 		if member := t.renamed_static_member(attr_node) {
 			return '${member}(${vargs.join(', ')})'
 		}
@@ -13219,6 +13227,28 @@ fn (mut t VTranspiler) visit_call_at(original Call, permit WideSink, permit_type
 			// A filter in the second argument otherwise runs before the receiver.
 			// V evaluates the elements of a single array literal in source order.
 			return '${t.runtime_helper('set_${method}')}([${obj}, ${vargs[0]}])'
+		}
+		if method == 'setdefault' {
+			dict_type := t.emitted_type(attr_node.value)
+			if t.is_map_expr(attr_node.value) || dict_type.starts_with('map[') {
+				assignable := is_simple_identifier(obj)
+					|| (obj.starts_with('self.') && is_simple_identifier(obj[5..]))
+					|| (node.api == '__py2v__.map_setdefault'
+						&& obj.split('.').all(is_simple_identifier(it)))
+				if vargs.len != 2 || !dict_type.starts_with('map[') || !assignable {
+					return t.unsupported_site('dict_setdefault_arguments',
+						'dict.setdefault requires a key and default value on a typed map', '')
+				}
+				// V hands back a copy: only an immutable value or an unused result keeps
+				// Python's sharing of the stored value.
+				if dict_type.all_after(']') !in ['int', 'i64', 'u64', 'f64', 'bool', 'string']
+					&& node.loc.str() != t.statement_call {
+					return t.unsupported_site('dict_setdefault_alias',
+						'the value dict.setdefault returns is shared with the dict', '')
+				}
+				type_args := '[${dict_type[4..].replace_once(']', ', ')}]'
+				return '${t.runtime_helper('map_setdefault')}${type_args}(mut ${obj}, ${vargs[0]}, ${vargs[1]})'
+			}
 		}
 		match method {
 			'strip', 'lstrip', 'rstrip' {
@@ -18476,6 +18506,13 @@ fn (mut t VTranspiler) infer_expr_type(expr Expr) string {
 							return '?${val_type}'
 						}
 						return val_type
+					}
+				}
+				if attr == 'setdefault' && expr.args.len == 2 && expr.keywords.len == 0
+					&& !expr.args.any(it is Starred) {
+					dict_type := t.emitted_type((expr.func as Attribute).value)
+					if dict_type.starts_with('map[') {
+						return dict_type.all_after(']')
 					}
 				}
 				match attr {
