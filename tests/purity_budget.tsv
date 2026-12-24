@@ -63,6 +63,7 @@ dict_get_eager.v	3
 dict_get_missing.v	13
 dict_get_mutating.v	3
 dict_get_receiver.v	3
+dict_list_items.v	11
 dict_local_any_writes.v	6
 dict_local_inferred_writes.v	6
 dict_widen_local.v	6

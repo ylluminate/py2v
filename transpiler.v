@@ -2615,7 +2615,7 @@ fn (mut t VTranspiler) runtime_helper_declaration(kind string) string {
 				"\treturn 'None'\n}"
 		}
 		'native_list_get' {
-			'fn ${name}[T](items []T, i int) T {\n\treturn items[if i < 0 { items.len + i } else { i }]\n}'
+			'fn ${name}[T](items []T, i i64) T {\n\treturn items[if i < 0 { items.len + i } else { i }]\n}'
 		}
 		'checked_list_index' {
 			'fn ${name}[T](items []T, index int) !T {\n' +
@@ -6612,7 +6612,7 @@ fn (mut t VTranspiler) visit_assignment(node Assign, package_initializer bool) s
 				}
 			}
 			Subscript, Attribute {
-				assigns << '${t.visit_expr(target)} = ${value_str}'
+				assigns << t.store_item(target, *node.value, value_str)
 			}
 			Name {
 				needs_mut := target.is_mutable || (t.extra_mut_vars[target.id] or { false })
@@ -14962,6 +14962,71 @@ fn (mut t VTranspiler) map_read(node Subscript, kind string, container string, k
 	return t.guarded_call('(${call} or { pyrt.fail(err) })', node.route, false)
 }
 
+// copy_is_same reports a type whose copy cannot miss a change to the original.
+fn copy_is_same(typ string) bool {
+	return typ in ['string', 'int', 'i64', 'f64', 'bool', 'Any'] || typ.starts_with('&pyrt.ListRef[')
+}
+
+// may_run_code reports a call, a comprehension or an assignment inside an expression.
+fn may_run_code(expr Expr) bool {
+	return expr is Call || expr is NamedExpr || comp_parts(expr) != none
+		|| condition_walrus_children(expr).any(may_run_code(it))
+}
+
+// is_held_item reports one item of a list, plain or shared, that a dictionary holds.
+fn (mut t VTranspiler) is_held_item(node Subscript) bool {
+	read := t.augmented_list_owner(*node.value) or { *node.value }
+	return read is Subscript && t.emitted_type(*read.value).starts_with('map[')
+		&& t.emitted_type(*node.value).starts_with('[]') && node.slice !is Slice
+		&& t.infer_expr_type(*node.slice) in ['int', '']
+}
+
+// held_place evaluates each key on the way to `expr` once, in order, and returns its place: a
+// shared list is a reference, and a plain one stays in its dictionary.
+fn (mut t VTranspiler) held_place(expr Expr, mut lines []string) ?string {
+	if shared := t.augmented_list_owner(expr) {
+		list := t.new_tmp('list')
+		lines << 'mut ${list} := ${t.visit_expr(shared)}'
+		return '${list}.items'
+	}
+	if expr is Subscript && t.emitted_type(*expr.value).starts_with('map[') {
+		items := t.held_place(*expr.value, mut lines)?
+		key := t.new_tmp('key')
+		lines << '${key} := ${t.map_read(expr, 'map_key', items, t.visit_expr(*expr.slice))}'
+		return '${items}[${key}]'
+	}
+	return if may_run_code(expr) { none } else { t.visit_expr(expr) }
+}
+
+// store_item replaces an item or an attribute. For an item of such a list it follows Python: the
+// value, the keys and the index in that order, once each. V's own store does so where none of
+// them can run code and the index cannot turn out to be negative.
+fn (mut t VTranspiler) store_item(target Expr, value Expr, code string) string {
+	plain := '${t.visit_expr(target)} = ${code}'
+	item := if target is Subscript && t.is_held_item(target) { target } else { return plain }
+	from_end := negative_literal(*item.slice) or { 0 }
+	counted := from_end == 0 && t.native_integer_bounds(*item.slice).low < 0
+	runs := may_run_code(value)
+	effects := runs || may_run_code(target)
+	if !effects && !counted { return plain }
+	mut lines := []string{}
+	mut stored := code
+	if runs || (effects && value !is Constant && copy_is_same(t.infer_expr_type(value))) {
+		stored = t.new_tmp('item')
+		lines << '${stored} := ${code}'
+	}
+	list := t.held_place(*item.value, mut lines) or { return plain }
+	mut index := if from_end > 0 { '${list}.len - ${from_end}' } else { t.visit_expr(*item.slice) }
+	if counted {
+		offset := t.new_tmp('idx')
+		lines << 'mut ${offset} := ${index}'
+		lines << 'if ${offset} < 0 { ${offset} += ${list}.len }'
+		index = offset
+	}
+	lines << '${list}[${index}] = ${stored}'
+	return lines.join('\n')
+}
+
 // visit_subscript emits V code for subscript access (Subscript).
 pub fn (mut t VTranspiler) visit_subscript(node Subscript) string {
 	value := as_receiver(t.visit_expr(node.value))
@@ -15015,15 +15080,19 @@ pub fn (mut t VTranspiler) visit_subscript(node Subscript) string {
 	}
 
 	if node.key_read != '' && checkable_map(t.emitted_type(node.value)) {
-		item := t.emitted_type(node.value).all_after(']')
-		read_value := item in ['string', 'int', 'i64', 'f64', 'bool', 'Any']
-			|| item.starts_with('&pyrt.ListRef[')
-		if read_value && node.key_read != 'store' {
+		if node.key_read != 'store' && copy_is_same(t.emitted_type(node.value).all_after(']')) {
 			return t.map_read(node, 'map_get', value, t.visit_expr(node.slice))
 		}
 		if node.key_read != 'once' {
 			return '${value}[${t.map_read(node, 'map_key', value, t.visit_expr(node.slice))}]'
 		}
+	}
+
+	// The lookup of a held list can run code, so a helper takes the list once.
+	item := t.emitted_type(*node.value).all_after_first('[]')
+	if node.ctx is Load && t.is_held_item(node) && copy_is_same(item)
+		&& t.native_integer_bounds(*node.slice).low < 0 {
+		return '${t.runtime_helper('native_list_get')}[${item}](${value}, ${t.visit_expr(node.slice)})'
 	}
 
 	// Handle negative indexing - V doesn't support negative indices

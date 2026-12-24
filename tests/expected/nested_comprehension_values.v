@@ -95,7 +95,7 @@ fn py2v_integer_inferred_sum1[T](items []T, start int, site string) T {
 	}
 }
 
-fn py2v_native_list_get1[T](items []T, i int) T {
+fn py2v_native_list_get1[T](items []T, i i64) T {
 	return items[if i < 0 { items.len + i } else { i }]
 }
 

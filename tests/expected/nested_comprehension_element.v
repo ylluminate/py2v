@@ -156,7 +156,7 @@ fn py2v_string_index1(value string, index i64, index_error ?IError) !string {
 	return chars[int(offset)].str()
 }
 
-fn py2v_native_list_get1[T](items []T, i int) T {
+fn py2v_native_list_get1[T](items []T, i i64) T {
 	return items[if i < 0 { items.len + i } else { i }]
 }
 

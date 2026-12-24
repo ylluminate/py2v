@@ -267,6 +267,10 @@ fn py2v_integer_mul1(a int, b int, site string, operation string) int {
 	return a * b
 }
 
+fn py2v_native_list_get1[T](items []T, i i64) T {
+	return items[if i < 0 { items.len + i } else { i }]
+}
+
 fn py2v_integer_sum1[T](items []T, start int, site string) int {
 	$if (T is $int && T !is u64) || T is bool {
 		mut total := start
@@ -341,7 +345,7 @@ fn py2v_entry1() ! {
 	mut first := py2v_map_get1(paths, 0)
 	first.items << 100
 	println([(py2v_map_get1(paths, 0).items.str()).str(), (py2v_map_get1(paths, 1).items.len).str(),
-		(py2v_map_get1(paths, 1).items[py2v_map_get1(paths, 1).items.len - 1]).str(),
+		(py2v_native_list_get1[int](py2v_map_get1(paths, 1).items, -1)).str(),
 		(py2v_integer_sum1(py2v_map_get1(paths, 0).items, 0, 'keyerror_present.py:36')).str(),
 		(py2v_list_pop_checked1[int](mut py2v_map_get1(paths, 1).items, -1) or { return pyrt.raise('IndexError', err.msg()) }).str(),
 		(py2v_map_get1(paths, 1).items.str()).str()].join(' '))

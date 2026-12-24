@@ -10289,11 +10289,15 @@ def _plan_error_propagation(tree: ast.Module, table: Optional[symbols.SymbolTabl
                    for a in c.args + c.keywords for m in ast.walk(a)
                    if isinstance(m, (ast.Call, ast.Subscript)))
 
+    def keeps_order(stmts: List[ast.stmt]) -> bool:
+        return not any(reorders(n) for stmt in stmts for n in ast.walk(stmt)
+                       if isinstance(n, (ast.BinOp, ast.Compare, ast.Call, ast.JoinedStr)))
+
     # Checked operations raise concrete V errors, which have no KeyError to hand on.
-    routes = bool(catching) and not any(
+    catches_keys = bool(catching) and not any(
         getattr(n, "_api", "").startswith("__py2v__.checked_") and "text" not in n._api
-        or isinstance(n, (ast.BinOp, ast.Compare, ast.Call, ast.JoinedStr)) and reorders(n)
         for n in ast.walk(tree))
+    routes = catches_keys and keeps_order(tree.body)
 
     def hides_a_name(node: ast.Try) -> bool:
         """Whether a guard's block would take the declaration of a name read outside it."""
@@ -10303,11 +10307,17 @@ def _plan_error_propagation(tree: ast.Module, table: Optional[symbols.SymbolTabl
         taken = {n._binding for n in names & inside if isinstance(n.ctx, ast.Store)} - old
         return any(n._binding in taken for n in names - inside)
 
+    # Where other code rules out routes, a `try` that looks up a list still catches its own misses.
+    bodies = [[n for n in body_calls(t) if isinstance(n, ast.Subscript)] for t in catching
+              if catches_keys and keeps_order(t.body) and not hides_a_name(t)]
+    local_keys = {n for reads in bodies for n in reads
+                  if any(_truth_kind(read, facts) == "list" for read in reads)}
+
     fallible: Set[int] = set()
 
     def can_fail(call: ast.AST, may_reach_handler: bool = True) -> bool:
         if isinstance(call, ast.Subscript):
-            return may_reach_handler and routes
+            return may_reach_handler and (routes or call in local_keys)
         if isinstance(call, ast.Raise):
             # a bare `raise` is planned with the handler it stands in
             return call.exc is not None and raised_class(call) != ""
