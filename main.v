@@ -74,24 +74,24 @@ fn run() {
 	exe_path := os.executable()
 	exe_dir := os.dir(exe_path)
 
-	// Try to find ast_dump.py relative to executable, then fall back to common locations
-	mut ast_dump_paths := []string{}
-	ast_dump_paths << os.join_path(exe_dir, 'frontend', 'ast_dump.py')
-	ast_dump_paths << os.join_path(exe_dir, '..', 'py2v', 'frontend', 'ast_dump.py')
-	ast_dump_paths << os.join_path(os.getwd(), 'py2v', 'frontend', 'ast_dump.py')
+	// Try to find the frontend relative to executable, then fall back to common locations
+	mut frontend_paths := []string{}
+	frontend_paths << os.join_path(exe_dir, 'frontend', 'start.py')
+	frontend_paths << os.join_path(exe_dir, '..', 'py2v', 'frontend', 'start.py')
+	frontend_paths << os.join_path(os.getwd(), 'py2v', 'frontend', 'start.py')
 
-	mut ast_dump_path := ''
-	for path in ast_dump_paths {
+	mut frontend_path := ''
+	for path in frontend_paths {
 		if os.exists(path) {
-			ast_dump_path = path
+			frontend_path = path
 			break
 		}
 	}
 
-	if ast_dump_path == '' {
-		eprintln('Error: Could not find ast_dump.py')
+	if frontend_path == '' {
+		eprintln('Error: Could not find frontend/start.py')
 		eprintln('Looked in:')
-		for path in ast_dump_paths {
+		for path in frontend_paths {
 			eprintln('  ${path}')
 		}
 		exit(1)
@@ -101,10 +101,8 @@ fn run() {
 	// cross-module imports to V modules.
 	python_cmd := $if windows { 'python' } $else { 'python3' }
 	if package_root != '' {
-		ast_dump_dir := os.dir(ast_dump_path)
 		out_root := if output_file != '' { output_file } else { 'out' }
-		skipped := translate_package(python_cmd, os.join_path(ast_dump_dir, 'ast_dump.py'),
-			package_root, out_root) or {
+		skipped := translate_package(python_cmd, frontend_path, package_root, out_root) or {
 			eprintln('error: ${err}')
 			exit(1)
 		}
@@ -143,7 +141,7 @@ fn run() {
 
 	// Run Python frontend to get JSON AST
 	// exec_opt returns an error that holds the frontend's output when it exits non-zero.
-	result := os.exec_opt([python_cmd, ast_dump_path, input_file]) or {
+	result := os.exec_opt([python_cmd, frontend_path, input_file]) or {
 		eprintln('Error running Python frontend:')
 		eprintln(err.msg().trim_space())
 		exit(1)

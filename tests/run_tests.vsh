@@ -1314,6 +1314,29 @@ for c in [['a syntax error', syntax_py, 'SyntaxError'],
 		failures << fail_line('FAIL', name, '')
 	}
 }
+// Python compiles the script it is started with on every run and keeps the compiled form of a
+// module. The frontend is large, so it has to be imported.
+pyc_root := os.join_path(frontend_root, 'pyc')
+good_py := os.join_path(frontend_root, 'good.py')
+os.write_file(good_py, 'print(1)\n') or { panic(err) }
+old_no_pyc := os.getenv('PYTHONDONTWRITEBYTECODE')
+os.unsetenv('PYTHONDONTWRITEBYTECODE')
+os.setenv('PYTHONPYCACHEPREFIX', pyc_root, true)
+kept := os.exec([py2v, good_py])
+os.unsetenv('PYTHONPYCACHEPREFIX')
+if old_no_pyc != '' {
+	os.setenv('PYTHONDONTWRITEBYTECODE', old_no_pyc, true)
+}
+kept_name := 'frontend: Python keeps its compiled form'
+if kept.exit_code == 0 && os.walk_ext(pyc_root, '.pyc').any(os.file_name(it).starts_with('ast_dump.')) {
+	report('PASS', kept_name, '')
+	passed++
+} else {
+	report('FAIL', kept_name, ' (exit ${kept.exit_code})')
+	println(excerpt_n(kept.output, 20))
+	failed++
+	failures << fail_line('FAIL', kept_name, '')
+}
 // In a package, a file the frontend cannot translate must not stop the others: the good
 // module is written, the bad file is named, and the run still exits 1.
 partial_pkg := os.join_path(frontend_root, 'pkg')
