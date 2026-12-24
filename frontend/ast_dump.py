@@ -747,14 +747,23 @@ def _has_main_guard(tree: ast.Module) -> Optional[ast.If]:
     return None
 
 
-def _rewrite_main_guard(tree: ast.Module) -> ast.Module:
+def _rewrite_main_guard(tree: ast.Module, is_program: bool) -> ast.Module:
     """Replace `if __name__ == "__main__":` with `def main():`.
 
     If the module already defines a `def main()`, rename it to `main_func()`
     and update any calls to `main()` inside the guard body accordingly.
+
+    V runs `main` after all other code of the module. In a program with more
+    code after the guard, the block stays in its place without the guard.
     """
     guard = _has_main_guard(tree)
     if guard is None:
+        return tree
+    place = tree.body.index(guard)
+    if is_program and any(not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+                                                ast.Import, ast.ImportFrom))
+                          for stmt in tree.body[place + 1:]):
+        tree.body[place:place + 1] = guard.body
         return tree
 
     # Check if there's already a def main() at module level
@@ -13869,7 +13878,7 @@ def _process_source(source: str, file_path: str, project: Optional[ProjectFacts]
     _mark_isinstance_subjects(tree)
 
     # Rewrite __main__ guard
-    tree = _rewrite_main_guard(tree)
+    tree = _rewrite_main_guard(tree, project is None)
     _plan_condition_walruses(tree)
 
     _drop_doctest_runs(tree)
