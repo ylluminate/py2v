@@ -10290,10 +10290,24 @@ def _plan_error_propagation(tree: ast.Module, table: Optional[symbols.SymbolTabl
                    if isinstance(m, (ast.Call, ast.Subscript)))
 
     # Checked operations raise concrete V errors, which have no KeyError to hand on.
-    routes = bool(catching) and not any(
+    can_catch_keys = bool(catching) and not any(
         getattr(n, "_api", "").startswith("__py2v__.checked_") and "text" not in n._api
-        or isinstance(n, (ast.BinOp, ast.Compare, ast.Call, ast.JoinedStr)) and reorders(n)
         for n in ast.walk(tree))
+    conflicts = {n for n in ast.walk(tree)
+                 if isinstance(n, (ast.BinOp, ast.Compare, ast.Call, ast.JoinedStr))
+                 and reorders(n)} if can_catch_keys else set()
+    routes = can_catch_keys and not conflicts
+    # A call in another try can prevent propagating errors across functions.
+    # A direct list lookup can still use its own handler, and V requires a
+    # checked read for the pointer stored in the dictionary.
+    local_keys: Set[ast.AST] = set()
+    if conflicts:
+        for guarded_try in catching:
+            if any(n in conflicts for stmt in guarded_try.body for n in ast.walk(stmt)):
+                continue
+            reads = [n for n in body_calls(guarded_try) if isinstance(n, ast.Subscript)]
+            if any(getattr(n, "_ref_vtype", "").startswith("&pyrt.ListRef[") for n in reads):
+                local_keys.update(reads)
 
     def hides_a_name(node: ast.Try) -> bool:
         """Whether a guard's block would take the declaration of a name read outside it."""
@@ -10307,7 +10321,7 @@ def _plan_error_propagation(tree: ast.Module, table: Optional[symbols.SymbolTabl
 
     def can_fail(call: ast.AST, may_reach_handler: bool = True) -> bool:
         if isinstance(call, ast.Subscript):
-            return may_reach_handler and routes
+            return may_reach_handler and (routes or call in local_keys)
         if isinstance(call, ast.Raise):
             # a bare `raise` is planned with the handler it stands in
             return call.exc is not None and raised_class(call) != ""

@@ -6611,7 +6611,29 @@ fn (mut t VTranspiler) visit_assignment(node Assign, package_initializer bool) s
 					}
 				}
 			}
-			Subscript, Attribute {
+			Attribute {
+				assigns << '${t.visit_expr(target)} = ${value_str}'
+			}
+			Subscript {
+				if target.slice !is Slice && target.slice !is Tuple
+					&& t.infer_expr_type(target.slice) !in ['bool', 'u64'] {
+					if owner := t.map_list_owner(target) {
+						// Python evaluates the right side before looking up the list.
+						item := t.new_tmp('item')
+						list := t.new_tmp('list')
+						assigns << '${item} := ${value_str}'
+						assigns << 'mut ${list} := ${t.visit_expr(owner)}'
+						position := if target.slice is Constant {
+							t.visit_expr(target.slice)
+						} else {
+							index := t.new_tmp('idx')
+							assigns << '${index} := ${t.visit_expr(target.slice)}'
+							'if ${index} < 0 { ${list}.items.len + ${index} } else { ${index} }'
+						}
+						assigns << '${list}.items[${position}] = ${item}'
+						continue
+					}
+				}
 				assigns << '${t.visit_expr(target)} = ${value_str}'
 			}
 			Name {
@@ -14953,6 +14975,17 @@ fn (mut t VTranspiler) map_read(node Subscript, kind string, container string, k
 	return t.guarded_call('(${call} or { pyrt.fail(err) })', node.route, false)
 }
 
+// map_list_owner identifies a shared list obtained by reading a dictionary.
+// Its key and container may have side effects, so emit the lookup just once.
+fn (mut t VTranspiler) map_list_owner(node Subscript) ?Expr {
+	owner := t.augmented_list_owner(*node.value)?
+	if owner is Subscript && owner.key_read in ['load', 'once']
+		&& checkable_map(t.emitted_type(*owner.value)) {
+		return owner
+	}
+	return none
+}
+
 // visit_subscript emits V code for subscript access (Subscript).
 pub fn (mut t VTranspiler) visit_subscript(node Subscript) string {
 	value := as_receiver(t.visit_expr(node.value))
@@ -15017,18 +15050,21 @@ pub fn (mut t VTranspiler) visit_subscript(node Subscript) string {
 		}
 	}
 
-	// Handle negative indexing - V doesn't support negative indices
-	if node.slice is UnaryOp && node.key_read == '' {
-		unary := node.slice as UnaryOp
-		if unary.op is USub {
-			if unary.operand is Constant {
-				c := unary.operand as Constant
-				if c.value is int {
-					// Convert arr[-n] to arr[arr.len - n]
-					n := c.value as int
-					return '${value}[${value}.len - ${n}]'
-				}
-			}
+	// The lookup can call user code. Pass it once, including for an index
+	// that only turns out to be negative at run time.
+	if node.ctx is Load && receiver_type.starts_with('[]') && node.slice !is Constant
+		&& node.slice !is Slice && node.slice !is Tuple && t.infer_expr_type(node.slice) !in [
+		'bool',
+		'u64',
+	]
+		&& (t.map_list_owner(node) != none || (node.value is Subscript
+			&& node.value.key_read == 'load' && checkable_map(t.emitted_type(*node.value.value)))) {
+		return '${t.runtime_helper('native_list_get')}[${receiver_type[2..]}](${value}, ${t.visit_expr(node.slice)})'
+	}
+
+	if node.key_read == '' {
+		if n := negative_literal(*node.slice) {
+			return '${value}[${value}.len - ${n}]'
 		}
 	}
 

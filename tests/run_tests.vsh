@@ -692,6 +692,34 @@ for refusal in [
 		failures << fail_line('FAIL', name, '')
 	}
 }
+// The earlier put() expressions in keyerror_present cannot move ahead of
+// their operands. A separate list lookup must still reach its own handler.
+guarded_source := os.join_path(execution_root, 'guarded_list.py')
+guarded_input := os.read_file(os.join_path(cases_dir, 'keyerror_present.py')) or { panic(err) }
+os.write_file(guarded_source, guarded_input + '
+try:
+    print(paths[step_key()][-2])
+    print(paths[step_key() + 99][-1])
+except KeyError:
+    print("missing")
+') or { panic(err) }
+guarded_v := os.join_path(execution_root, 'guarded_list.v')
+guarded_translation := translate_source(py2v, guarded_source)
+os.write_file(guarded_v, guarded_translation.output) or { panic(err) }
+guarded_run := run_generated(guarded_v)
+guarded_python := os.exec([python, '-X', 'utf8', '-I', guarded_source])
+guarded_name := 'dict lookup: one key evaluation per list index'
+if guarded_translation.exit_code == 0 && guarded_run.exit_code == 0 && guarded_python.exit_code == 0
+	&& guarded_python.output.replace('\r', '').ends_with('step\n0\nstep\nmissing\n')
+	&& guarded_run.output.replace('\r', '') == guarded_python.output.replace('\r', '') {
+	report('PASS', guarded_name, '')
+	passed++
+} else {
+	report('FAIL', guarded_name, '')
+	println(excerpt_n(guarded_run.output, 20))
+	failed++
+	failures << fail_line('FAIL', guarded_name, '')
+}
 // dict.pop of a missing key without a default raises KeyError instead of returning zero.
 pop_source := os.join_path(execution_root, 'dict_pop_missing.py')
 os.write_file(pop_source, 'd = {"a": 1}\nprint(d.pop("missing"))\n') or { panic(err) }

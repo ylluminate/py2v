@@ -31,6 +31,16 @@ pub fn py2v_new_tally() Tally {
 	return py2v_instance
 }
 
+fn step_key() int {
+	println('step')
+	return 1
+}
+
+fn replacement() int {
+	println('replacement')
+	return 23
+}
+
 fn fill(mut row map[string]int) {
 	row['seen'] = 1
 }
@@ -267,6 +277,10 @@ fn py2v_integer_mul1(a int, b int, site string, operation string) int {
 	return a * b
 }
 
+fn py2v_native_list_get1[T](items []T, i int) T {
+	return items[if i < 0 { items.len + i } else { i }]
+}
+
 fn py2v_integer_sum1[T](items []T, start int, site string) int {
 	$if (T is $int && T !is u64) || T is bool {
 		mut total := start
@@ -295,12 +309,12 @@ fn py2v_entry1() ! {
 		if (word !in counts) {
 			counts[word] = 0
 		}
-		counts[py2v_map_key1(counts, word)] = py2v_integer_add1(counts[py2v_map_key1(counts, word)], 1, 'keyerror_present.py:18', 'addition')
+		counts[py2v_map_key1(counts, word)] = py2v_integer_add1(counts[py2v_map_key1(counts, word)], 1, 'keyerror_present.py:28', 'addition')
 	}
 	mut total := 0
 	for word in words {
 		py2v_old1 := total
-		py2v_aug_result2 := py2v_integer_add1(py2v_old1, int(py2v_integer_mul1(py2v_map_get1[string, int](counts, word), py2v_map_get1[string, int](counts, word), 'keyerror_present.py:21', 'multiplication')), 'keyerror_present.py:21', 'addition')
+		py2v_aug_result2 := py2v_integer_add1(py2v_old1, int(py2v_integer_mul1(py2v_map_get1[string, int](counts, word), py2v_map_get1[string, int](counts, word), 'keyerror_present.py:31', 'multiplication')), 'keyerror_present.py:31', 'addition')
 		total = py2v_aug_result2
 	}
 	println(counts.str() + ' ' + total.str() + ' ' + (words.map(py2v_map_get1[string, int](counts, it))).str() + ' ' + ('${py2v_format1(py2v_map_get1[string, int](counts, 'to'), '', '>', '', false, 3, '', -1, '')}|${py2v_map_get1[string, int](counts, 'be')}').str())
@@ -323,7 +337,7 @@ fn py2v_entry1() ! {
 		mut py2v_container3 := &row
 		py2v_index4 := py2v_map_key1(*py2v_container3, 'n')
 		py2v_old5 := (*py2v_container3)[py2v_index4]
-		py2v_aug_result6 := py2v_integer_add1(py2v_old5, py2v_map_get1[string, int](rows[py2v_map_key1(rows, name)], 'n'), 'keyerror_present.py:29', 'addition')
+		py2v_aug_result6 := py2v_integer_add1(py2v_old5, py2v_map_get1[string, int](rows[py2v_map_key1(rows, name)], 'n'), 'keyerror_present.py:39', 'addition')
 		(*py2v_container3)[py2v_index4] = py2v_aug_result6
 	}
 	println(rows.str() + ' ' + (if py2v_map_get1[string, int](rows[py2v_map_key1(rows, 'x')], 'n') < py2v_map_get1[string, int](rows[py2v_map_key1(rows, 'y')], 'n') {
@@ -341,16 +355,34 @@ fn py2v_entry1() ! {
 	mut first := py2v_map_get1(paths, 0)
 	first.items << 100
 	println([(py2v_map_get1(paths, 0).items.str()).str(), (py2v_map_get1(paths, 1).items.len).str(),
-		(py2v_map_get1(paths, 1).items[py2v_map_get1(paths, 1).items.len - 1]).str(),
-		(py2v_integer_sum1(py2v_map_get1(paths, 0).items, 0, 'keyerror_present.py:36')).str(),
+		(py2v_native_list_get1[int](py2v_map_get1(paths, 1).items, -1)).str(),
+		(py2v_integer_sum1(py2v_map_get1(paths, 0).items, 0, 'keyerror_present.py:46')).str(),
 		(py2v_list_pop_checked1[int](mut py2v_map_get1(paths, 1).items, -1) or { return pyrt.raise('IndexError', err.msg()) }).str(),
 		(py2v_map_get1(paths, 1).items.str()).str()].join(' '))
+	println(py2v_native_list_get1[int](py2v_map_get1(paths, step_key()).items, -1))
+	py2v_item7 := replacement()
+	mut py2v_list8 := py2v_map_get1(paths, step_key())
+	py2v_idx9 := -1
+	py2v_list8.items[if py2v_idx9 < 0 { py2v_list8.items.len + py2v_idx9 } else { py2v_idx9 }] = py2v_item7
+	println(py2v_map_get1(paths, 1).items.str())
+	println(py2v_native_list_get1[int](py2v_map_get1(paths, step_key()).items, -2))
+	offset := 1
+	println(py2v_native_list_get1[int](py2v_map_get1(paths, step_key()).items, -offset))
+	py2v_item10 := replacement()
+	mut py2v_list11 := py2v_map_get1(paths, step_key())
+	py2v_idx12 := -offset
+	py2v_list11.items[if py2v_idx12 < 0 { py2v_list11.items.len + py2v_idx12 } else { py2v_idx12 }] = py2v_item10
+	println(py2v_map_get1(paths, 1).items.str())
+	pairs := {
+		1: [3, 7]
+	}
+	println(py2v_native_list_get1[int](pairs[py2v_map_key1(pairs, step_key())], -1))
 	tallies := map[string]Tally{
 		't': py2v_new_tally()
 	}
 	mut acc := 0
 	for _ in int(0) .. int(3) {
-		acc = py2v_integer_add1(tallies[py2v_map_key1(tallies, 't')].plus(acc), 1, 'keyerror_present.py:40', 'addition')
+		acc = py2v_integer_add1(tallies[py2v_map_key1(tallies, 't')].plus(acc), 1, 'keyerror_present.py:60', 'addition')
 	}
 	println(acc.str() + ' ' + (tallies[py2v_map_key1(tallies, 't')].hits).str())
 	flags := map[bool]string{

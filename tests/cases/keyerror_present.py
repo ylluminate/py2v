@@ -1,3 +1,13 @@
+def step_key() -> int:
+    print("step")
+    return 1
+
+
+def replacement() -> int:
+    print("replacement")
+    return 23
+
+
 class Tally:
     def __init__(self) -> None:
         self.hits = 0
@@ -34,6 +44,16 @@ for step in range(4):
 first = paths[0]
 first.append(100)
 print(paths[0], len(paths[1]), paths[1][-1], sum(paths[0]), paths[1].pop(), paths[1])
+print(paths[step_key()][-1])
+paths[step_key()][-1] = replacement()
+print(paths[1])
+print(paths[step_key()][-2])
+offset = 1
+print(paths[step_key()][-offset])
+paths[step_key()][-offset] = replacement()
+print(paths[1])
+pairs = {1: [3, 7]}
+print(pairs[step_key()][-1])
 tallies: dict[str, Tally] = {"t": Tally()}
 acc = 0
 for _ in range(3):
