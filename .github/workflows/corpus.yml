@@ -12,9 +12,31 @@ permissions:
   contents: read
 
 jobs:
-  corpus:
+  list:
     runs-on: ubuntu-latest
-    # 31 and 50 minutes in two runs on a hosted runner, most of that for sympy.
+    timeout-minutes: 5
+    outputs:
+      projects: ${{ steps.rows.outputs.projects }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Collect nightly projects
+        id: rows
+        run: |
+          names=$(awk -F'\t' '!/^[[:space:]]*(#|$)/ && $5 == "nightly" {print $1}' tests/corpus_projects.tsv | jq -Rnc '[inputs]')
+          test "$names" != '[]'
+          echo "projects=$names" >> "$GITHUB_OUTPUT"
+
+  corpus:
+    needs: list
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        project: ${{ fromJSON(needs.list.outputs.projects) }}
+    # Each large project runs in its own job so yt-dlp, TheAlgorithms, textual
+    # and sympy overlap instead of sharing a single 120-minute budget.
     timeout-minutes: 120
     steps:
       - name: Checkout code
@@ -26,5 +48,5 @@ jobs:
       - name: Build
         run: v .
 
-      - name: Real projects (pinned, large)
-        run: v tests/corpus_projects.vsh --tier nightly
+      - name: Real project (${{ matrix.project }})
+        run: v tests/corpus_projects.vsh --only "${{ matrix.project }}"
