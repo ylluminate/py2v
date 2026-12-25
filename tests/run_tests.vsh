@@ -863,6 +863,17 @@ if default_analysis.exit_code == 0 {
 	failed++
 	failures << fail_line('FAIL', default_analysis_name, '')
 }
+external_lookup_analysis := os.exec([python, '-B', os.join_path(script_dir, 'infer_external_lookup_test.py')])
+external_lookup_analysis_name := 'frontend: external module prefix lookup and negative caching'
+if external_lookup_analysis.exit_code == 0 {
+	report('PASS', external_lookup_analysis_name, '')
+	passed++
+} else {
+	report('FAIL', external_lookup_analysis_name, '')
+	println(excerpt_n(external_lookup_analysis.output, 20))
+	failed++
+	failures << fail_line('FAIL', external_lookup_analysis_name, '')
+}
 frozen_unit := os.exec([@VEXE, 'test', os.join_path(project_dir, 'pyrt', 'frozenset_from_test.v')])
 frozen_unit_name := 'builtins: immutable set identity and copying'
 if frozen_unit.exit_code == 0 {

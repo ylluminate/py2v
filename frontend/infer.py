@@ -344,8 +344,8 @@ class Analyzer:
         self._api_type_cache: Dict[str, int] = {}
         self._base_cache: Dict[int, int] = {}
         self._base_quality: Dict[int, bool] = {}
-        self._external_cache: Dict[str, int] = {}
-        self._external_class_cache: Dict[str, JSON] = {}
+        self._external_cache: Dict[str, Optional[int]] = {}
+        self._external_class_cache: Dict[str, Optional[JSON]] = {}
         self.active_class: Optional[int] = None
         self.enum_classes: Set[int] = set()
         self.declared_fields: Dict[Tuple[int, str], int] = {}
@@ -487,11 +487,14 @@ class Analyzer:
         """Resolve a fully qualified exported value, never importing its code."""
         if qualified in self.externals:
             return {"kind": "module", "module": qualified}
-        for module in sorted(self.externals, key=lambda x: (-len(x), x)):
-            if not qualified.startswith(module + "."):
+        dot = qualified.rfind(".")
+        while dot >= 0:
+            module = qualified[:dot]
+            dot = qualified.rfind(".", 0, dot) if dot > 0 else -1
+            summary = self.externals.get(module)
+            if summary is None:
                 continue
             path = qualified[len(module) + 1:].split(".")
-            summary = self.externals[module]
             name = path.pop(0)
             entry: Optional[JSON] = None
             if name in summary.get("functions", {}):
@@ -531,6 +534,7 @@ class Analyzer:
             return self._external_cache[qualified]
         entry = self.external_entry(qualified)
         if entry is None:
+            self._external_cache[qualified] = None
             return None
         kind = entry["kind"]
         if kind == "module":
@@ -565,6 +569,7 @@ class Analyzer:
         if entry is not None and entry["kind"] == "class":
             self._external_class_cache[name] = entry["data"]
             return entry["data"]
+        self._external_class_cache[name] = None
         return None
 
     # Runtime-library manifest: passive signatures, never importing code.
