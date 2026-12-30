@@ -6722,6 +6722,37 @@ fn (mut t VTranspiler) modulo_expression(left Expr, right Expr, a string, b stri
 	return '${paren_left(a, 5)} % ${paren_right(b, 5)}'
 }
 
+fn (mut t VTranspiler) is_bool_slice(e Expr) bool {
+	return match e {
+		Compare { true }
+		UnaryOp { e.op is Not }
+		BoolOp { e.values.all(t.is_bool_slice(it)) }
+		IfExp { t.is_bool_slice(*e.body) && t.is_bool_slice(*e.orelse) }
+		NamedExpr { t.is_bool_slice(*e.value) }
+		else { t.infer_expr_type(e) == 'bool' }
+	}
+}
+
+fn (mut t VTranspiler) aug_subscript_index(arr string, idx string, slice Expr) string {
+	if t.is_bool_slice(slice) {
+		return 'int(${idx})'
+	}
+	return match t.infer_expr_type(slice) {
+		'u8', 'u16', 'u32', 'u64' {
+			'if u64(${idx}) >= u64(${arr}.len) { ${arr}.len } else { int(${idx}) }'
+		}
+		'i64' {
+			'if (${idx}) < -i64(${arr}.len) || (${idx}) >= i64(${arr}.len) { ${arr}.len } else if (${idx}) < 0 { ${arr}.len + int(${idx}) } else { int(${idx}) }'
+		}
+		'i8', 'i16', 'i32' {
+			'if int(${idx}) < 0 { ${arr}.len + int(${idx}) } else { int(${idx}) }'
+		}
+		else {
+			'if ${idx} < 0 { ${arr}.len + ${idx} } else { ${idx} }'
+		}
+	}
+}
+
 // captured_aug_assign captures a subscript's container and index, or an attribute's receiver,
 // before reading the old value and evaluating the right operand. The store reuses them.
 fn (mut t VTranspiler) captured_aug_assign(node AugAssign, op_type string) string {
@@ -6754,7 +6785,7 @@ fn (mut t VTranspiler) captured_aug_assign(node AugAssign, op_type string) strin
 		lines << '${index} := ${t.map_read(sub, 'map_key', '*${container}', t.visit_expr(*sub.slice))}'
 		// Negative indices are interpreted afresh at the store, as in Python.
 		if t.infer_expr_type(*sub.value).starts_with('[]') {
-			target = '(*${container})[if ${index} < 0 { ${container}.len + ${index} } else { ${index} }]'
+			target = '(*${container})[${t.aug_subscript_index(container, index, *sub.slice)}]'
 		} else {
 			target = '(*${container})[${index}]'
 		}
@@ -6777,7 +6808,15 @@ fn (mut t VTranspiler) captured_aug_assign(node AugAssign, op_type string) strin
 	old := t.new_tmp('old')
 	shared_add := op_type == 'Add' && t.infer_expr_type(*node.target).starts_with('&pyrt.ListRef[')
 	lines << '${if shared_add { 'mut ' } else { '' }}${old} := ${target}'
-	value := t.visit_expr(node.value)
+	mut value := t.visit_expr(node.value)
+	right_type := t.infer_expr_type(node.value)
+	right_as_float := right_type == 'Py2vNumber'
+		&& (t.infer_expr_type(*node.target) == 'f64'
+			|| (op_type == 'Div' && t.aug_target_type(*node.target) in ['f64', 'float']))
+	if right_as_float {
+		t.runtime_helper('numeric_as_float')
+		value = '${as_receiver(value)}.as_float()'
+	}
 	if shared_add {
 		lines << t.push_items('${old}.items', value)
 		lines << '${target} = ${old}'
@@ -6785,8 +6824,19 @@ fn (mut t VTranspiler) captured_aug_assign(node AugAssign, op_type string) strin
 		result := t.new_tmp('aug_result')
 		lines << '${result} := ${t.modulo_expression(*node.target, node.value, old, value, node.loc)}'
 		lines << '${target} = ${result}'
+	} else if op_type == 'Div' && t.aug_target_type(*node.target) in ['f64', 'float']
+		&& (right_type in ['f64', 'float', 'Py2vNumber', ''] || is_v_int_type(right_type))
+		&& !t.nonzero_divisor(node.value) && !t.nonzero_sum(node.value) {
+		divisor := if right_type in ['f64', 'float', 'Py2vNumber'] {
+			value
+		} else {
+			as_f64_argument(right_type, value)
+		}
+		result := t.new_tmp('aug_result')
+		lines << '${result} := ${t.runtime_helper('true_div')}(${old}, ${divisor})'
+		lines << '${target} = ${result}'
 	} else {
-		lines << t.visit_aug_assign_once(node, op_type, target, value, old)
+		lines << t.visit_aug_assign_once(node, op_type, target, value, old, right_as_float)
 	}
 	code := lines.join('\n')
 	if node.target is Name && target.starts_with('(*') {
@@ -6835,7 +6885,11 @@ pub fn (mut t VTranspiler) visit_aug_assign(node AugAssign) string {
 		return t.captured_aug_assign(node, op_type)
 	}
 	if op_type == 'Mod' || (op_type in ['Pow', 'FloorDiv'] && has_list_reference(*node.target))
-		|| (op_type == 'Add' && t.infer_expr_type(*node.target).starts_with('&pyrt.ListRef[')) {
+		|| (op_type == 'Add' && t.infer_expr_type(*node.target).starts_with('&pyrt.ListRef['))
+		|| (target_expr is Subscript
+			&& (target_expr.value is Name || t.augmented_list_owner(*target_expr.value) != none)
+			&& t.infer_expr_type(*target_expr.value).starts_with('[]')
+			&& t.infer_expr_type(*target_expr.slice) in ['u8', 'u16', 'u32', 'u64', 'i64']) {
 		return t.captured_aug_assign(node, op_type)
 	}
 	// `**=` and `//=` become `target = f(target, val)`, which names the target twice. Python
@@ -6859,7 +6913,10 @@ pub fn (mut t VTranspiler) visit_aug_assign(node AugAssign) string {
 	}
 	target := t.visit_expr(target_node)
 	mut val := t.visit_expr(node.value)
-	if right_type == 'Py2vNumber' && left_type == 'f64' {
+	right_as_float := right_type == 'Py2vNumber'
+		&& (left_type == 'f64'
+			|| (op_type == 'Div' && t.aug_target_type(*node.target) in ['f64', 'float']))
+	if right_as_float {
 		t.runtime_helper('numeric_as_float')
 		val = '${as_receiver(val)}.as_float()'
 	}
@@ -6876,7 +6933,7 @@ pub fn (mut t VTranspiler) visit_aug_assign(node AugAssign) string {
 		}
 		'${target} = ${t.runtime_helper('true_div')}(${old}, ${divisor})'
 	} else {
-		t.visit_aug_assign_once(node, op_type, target, val, old)
+		t.visit_aug_assign_once(node, op_type, target, val, old, right_as_float)
 	}
 	if node.target is Name && target.starts_with('(*') {
 		code = 'unsafe {\n${t.indent_code(code, 1)}\n}'
@@ -7094,7 +7151,7 @@ fn is_plain_index(e Expr) bool {
 
 // visit_aug_assign_once emits an augmented assignment whose target and value are already
 // rendered, so that each is evaluated as written.
-fn (mut t VTranspiler) visit_aug_assign_once(node AugAssign, op_type string, target string, val string, old string) string {
+fn (mut t VTranspiler) visit_aug_assign_once(node AugAssign, op_type string, target string, val string, old string, right_as_float bool) string {
 	if code := t.native_integer_binary(op_type, *node.target, node.value, old, val, node.loc, true) {
 		if target != old {
 			result := t.new_tmp('aug_result')
@@ -7110,17 +7167,29 @@ fn (mut t VTranspiler) visit_aug_assign_once(node AugAssign, op_type string, tar
 		if left_ann == '' {
 			left_ann = t.infer_expr_type(node.target)
 		}
-		if right_ann == '' {
+		if right_as_float {
+			right_ann = 'f64'
+		} else if right_ann == '' {
 			right_ann = t.infer_expr_type(node.value)
 		}
 		is_float := left_ann in ['f64', 'float', 'f32'] || right_ann in ['f64', 'float', 'f32']
-		if is_float {
+		expr := if is_float {
 			if code := t.float_floor_division(node.value, left_ann, right_ann, old, val) {
-				return '${target} = ${code}'
+				code
+			} else {
+				'math.floor(${old} / ${paren_right(val, 5)})'
 			}
-			return '${target} = math.floor(${old} / ${paren_right(val, 5)})'
+		} else {
+			'math.divide_floored(${old}, ${val}).quot'
 		}
-		return '${target} = math.divide_floored(${old}, ${val}).quot'
+		if target != old && !t.runs_no_code(node.value)
+			&& (is_float || (node.target is Subscript
+				&& t.infer_expr_type(*(node.target as Subscript).slice) in ['u8', 'u16', 'u32',
+					'u64', 'i64'])) {
+			result := t.new_tmp('aug_result')
+			return '${result} := ${expr}\n${target} = ${result}'
+		}
+		return '${target} = ${expr}'
 	}
 	// Pow has no V operator; expand to assignment with math function
 	if op_type == 'Pow' {
@@ -7135,10 +7204,19 @@ fn (mut t VTranspiler) visit_aug_assign_once(node AugAssign, op_type string, tar
 		is_float := left_ann in ['f64', 'float', 'f32'] || right_ann in ['f64', 'float', 'f32']
 		// Negative exponent: Python auto-promotes to float (x **= -1 gives float)
 		is_neg_exp := node.value is UnaryOp && (node.value as UnaryOp).op is USub
-		if is_float || is_neg_exp {
-			return '${target} = ${t.float_power(*node.target, node.value, old, val)}'
+		expr := if is_float || is_neg_exp {
+			t.float_power(*node.target, node.value, old, val)
+		} else {
+			t.checked_integer('power', [old, val], node.loc)
 		}
-		return '${target} = ${t.checked_integer('power', [old, val], node.loc)}'
+		if target != old && !t.runs_no_code(node.value)
+			&& (is_float || is_neg_exp || (node.target is Subscript
+				&& t.infer_expr_type(*(node.target as Subscript).slice) in ['u8', 'u16', 'u32',
+					'u64', 'i64'])) {
+			result := t.new_tmp('aug_result')
+			return '${result} := ${expr}\n${target} = ${result}'
+		}
+		return '${target} = ${expr}'
 	}
 	// `xs += ys` on a list appends; V has no `+=` for arrays
 	if op_type == 'Add' && node.target is Name {
@@ -15060,7 +15138,7 @@ pub fn (mut t VTranspiler) visit_subscript(node Subscript) string {
 		&& node.slice !is Constant && t.infer_expr_type(node.slice) == 'int' {
 		return '${t.runtime_helper('native_list_get')}[${receiver_type[2..]}](${value}, ${index})'
 	}
-	if t.infer_expr_type(node.slice) in ['u64', 'bool'] {
+	if t.infer_expr_type(node.slice) == 'u64' || t.is_bool_slice(node.slice) {
 		container := t.infer_expr_type(node.value)
 		if container.starts_with('[]') || container in ['string', 'array'] {
 			index = 'int(${index})'
