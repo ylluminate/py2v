@@ -267,47 +267,92 @@ fn test_captured_vs_direct_float_aug_assign_py2vnumber_matrix() {
 		assert !v_out_p.contains('AFTER'), '${item[0]} wrote list: ${v_out_p}'
 	}
 
-	// Paired compile-time rejection matrix matching base 6d73fc48:
-	// Where `t.infer_expr_type(*node.target)` is `'float'` (not `'f64'`), BOTH direct
-	// `int` and captured `c_int64` must reject `Py2vNumber` at compile time BEFORE any
-	// runtime side effects execute for non-Div ops (including s4cl9 `//=` at 0.1/0.0,
-	// s4cx11 negative-base complex `**=` with side-effecting `pick`, and `+=`/`-=`/`*=`/`%=`).
-	compile_reject_cases := [
-		['s4cx11_complex_pow_captured',
-			'from ctypes import c_int64\ndef pick(w: c_int64) -> c_int64:\n    print("PICK_RAN")\n    return w\ndef f(w: c_int64, a: int, b: float) -> None:\n    zs = [-2.0, 2.0]\n    zs[pick(w)] **= max(a, b)\n    print(zs)\nf(0, 0, 0.5)\n'],
-		['s4cx11_complex_pow_direct',
-			'def pick(i: int) -> int:\n    print("PICK_RAN")\n    return i\ndef f(i: int, a: int, b: float) -> None:\n    zs = [-2.0, 2.0]\n    zs[pick(i)] **= max(a, b)\n    print(zs)\nf(0, 0, 0.5)\n'],
-		['s4cl9_fdiv_frac_captured',
-			'from ctypes import c_int64\ndef f(w: c_int64, a: int, b: float) -> None:\n    fs = [1.0, 2.0]\n    fs[w] //= max(a, b)\n    print(fs)\nf(0, 0, 0.1)\n'],
-		['s4cl9_fdiv_frac_direct',
-			'def f(i: int, a: int, b: float) -> None:\n    fs = [1.0, 2.0]\n    fs[i] //= max(a, b)\n    print(fs)\nf(0, 0, 0.1)\n'],
-		['s4cl9_fdiv_zero_captured',
-			'from ctypes import c_int64\ndef f(w: c_int64, a: int, b: float) -> None:\n    fs = [1.0, 2.0]\n    fs[w] //= max(a, b)\n    print(fs)\nf(0, 0, 0.0)\n'],
-		['s4cl9_fdiv_zero_direct',
-			'def f(i: int, a: int, b: float) -> None:\n    fs = [1.0, 2.0]\n    fs[i] //= max(a, b)\n    print(fs)\nf(0, 0, 0.0)\n'],
-		['add_captured',
-			'from ctypes import c_int64\ndef f(w: c_int64, a: int, b: float) -> None:\n    zs = [2.5, 9.0]\n    zs[w] += max(a, b)\n    print(zs)\nf(0, 3, 2.5)\n'],
-		['add_direct',
-			'def f(i: int, a: int, b: float) -> None:\n    zs = [2.5, 9.0]\n    zs[i] += max(a, b)\n    print(zs)\nf(0, 3, 2.5)\n'],
-		['sub_captured',
-			'from ctypes import c_int64\ndef f(w: c_int64, a: int, b: float) -> None:\n    zs = [2.5, 9.0]\n    zs[w] -= max(a, b)\n    print(zs)\nf(0, 3, 2.5)\n'],
-		['sub_direct',
-			'def f(i: int, a: int, b: float) -> None:\n    zs = [2.5, 9.0]\n    zs[i] -= max(a, b)\n    print(zs)\nf(0, 3, 2.5)\n'],
-		['mul_captured',
-			'from ctypes import c_int64\ndef f(w: c_int64, a: int, b: float) -> None:\n    zs = [2.5, 9.0]\n    zs[w] *= max(a, b)\n    print(zs)\nf(0, 3, 2.5)\n'],
-		['mul_direct',
-			'def f(i: int, a: int, b: float) -> None:\n    zs = [2.5, 9.0]\n    zs[i] *= max(a, b)\n    print(zs)\nf(0, 3, 2.5)\n'],
-		['mod_captured',
-			'from ctypes import c_int64\ndef f(w: c_int64, a: int, b: float) -> None:\n    zs = [1.0, 9.0]\n    zs[w] %= max(a, b)\n    print(zs)\nf(0, 0, 0.1)\n'],
-		['mod_direct',
-			'def f(i: int, a: int, b: float) -> None:\n    zs = [1.0, 9.0]\n    zs[i] %= max(a, b)\n    print(zs)\nf(0, 0, 0.1)\n'],
-	]
-	for item in compile_reject_cases {
-		v_rc_e, v_out_e, _, _, _ := run_py2v_snippet(root, 'reject_${item[0]}', item[1])
-		assert v_rc_e != 0, '${item[0]} unexpectedly compiled/ran: ${v_out_e}'
-		assert v_out_e.contains('error:'), '${item[0]} did not fail at V compile time: ${v_out_e}'
-		assert !v_out_e.contains('V panic:'), '${item[0]} reached runtime panic: ${v_out_e}'
-		assert !v_out_e.contains('py2v_unsupported_complex_power'), '${item[0]} reached complex-power panic: ${v_out_e}'
+	// With full float-list Py2vNumber augmented assignment lowering, BOTH direct `int`
+	// and captured `c_int64` paths match CPython across all 7 ops (+=, -=, *=, /=, //=,
+	// %=, **=), raise exact ZeroDivisionError/modulo-by-zero on 0.0, and fail identically
+	// on negative-base fractional power (unsupported complex result).
+	v_rc_m, v_out_m, py_rc_m, py_out_m, _ := run_py2v_snippet(root, 'mixed_num_all_ops_pair',
+		'from ctypes import c_int64
+
+def run_all(i: int, w: c_int64, a: int, b: float) -> None:
+    d_add = [2.5, 9.0]; c_add = [2.5, 9.0]
+    d_add[i] += max(a, b); c_add[w] += max(a, b)
+    d_sub = [2.5, 9.0]; c_sub = [2.5, 9.0]
+    d_sub[i] -= max(a, b); c_sub[w] -= max(a, b)
+    d_mul = [2.5, 9.0]; c_mul = [2.5, 9.0]
+    d_mul[i] *= max(a, b); c_mul[w] *= max(a, b)
+    d_fd = [1.0, 2.0]; c_fd = [1.0, 2.0]
+    d_fd[i] //= max(a, b); c_fd[w] //= max(a, b)
+    d_mod = [1.0, 9.0]; c_mod = [1.0, 9.0]
+    d_mod[i] %= max(a, b); c_mod[w] %= max(a, b)
+    print(d_add, c_add, d_sub, c_sub, d_mul, c_mul, d_fd, c_fd, d_mod, c_mod)
+
+run_all(0, 0, 3, 2.5)
+run_all(0, 0, 2, 2.5)
+run_all(0, 0, 0, 0.1)
+')
+	assert py_rc_m == 0, py_out_m
+	assert v_rc_m == 0, v_out_m
+	assert v_out_m.trim_space() == py_out_m.trim_space(), 'v:\n${v_out_m}\npy:\n${py_out_m}'
+
+	for item in [
+		['fdiv_zero_direct',
+			'def f(i: int, a: int, b: float) -> None:\n    fs = [1.0, 2.0]\n    fs[i] //= max(a, b)\n    print("AFTER", fs)\nf(0, 0, 0.0)\n',
+			'division by zero'],
+		['fdiv_zero_captured',
+			'from ctypes import c_int64\ndef f(w: c_int64, a: int, b: float) -> None:\n    fs = [1.0, 2.0]\n    fs[w] //= max(a, b)\n    print("AFTER", fs)\nf(0, 0, 0.0)\n',
+			'division by zero'],
+		['mod_zero_direct',
+			'def f(i: int, a: int, b: float) -> None:\n    zs = [1.0, 9.0]\n    zs[i] %= max(a, b)\n    print("AFTER", zs)\nf(0, 0, 0.0)\n',
+			'modulo by zero'],
+		['mod_zero_captured',
+			'from ctypes import c_int64\ndef f(w: c_int64, a: int, b: float) -> None:\n    zs = [1.0, 9.0]\n    zs[w] %= max(a, b)\n    print("AFTER", zs)\nf(0, 0, 0.0)\n',
+			'modulo by zero'],
+	] {
+		v_rc_z, v_out_z, py_rc_z, py_out_z, _ := run_py2v_snippet(root, item[0], item[1])
+		assert py_rc_z != 0 && py_out_z.contains('ZeroDivisionError'), '${item[0]} py: ${py_out_z}'
+		assert v_rc_z != 0 && v_out_z.contains(item[2]), '${item[0]} v: ${v_out_z}'
+		assert !v_out_z.contains('AFTER'), '${item[0]} wrote list: ${v_out_z}'
+	}
+
+	// Dynamic `f64 **= Py2vNumber` on stable direct targets shares `py2v_float_pow`'s
+	// runtime domain check (matching ordinary `f64 **= f64`): the same function succeeds
+	// and matches CPython on real-valued calls (counting `PICK_RAN` once per call), and
+	// compiles cleanly then stops at runtime with `py2v_unsupported_complex_power` (after
+	// `PICK_RAN` runs once and before `AFTER`) on negative-base fractional exponents.
+	for item in [
+		['pow_real_captured',
+			'from ctypes import c_int64\ndef pick(w: c_int64) -> c_int64:\n    print("PICK_RAN")\n    return w\ndef f(w: c_int64, a: int, b: float) -> None:\n    zs = [-2.0, 2.0]\n    zs[pick(w)] **= max(a, b)\n    print("AFTER", zs)\nf(1, 0, 0.5)\nf(0, 2, 0.5)\n'],
+		['pow_real_direct',
+			'def pick(i: int) -> int:\n    print("PICK_RAN")\n    return i\ndef f(i: int, a: int, b: float) -> None:\n    zs = [-2.0, 2.0]\n    zs[pick(i)] **= max(a, b)\n    print("AFTER", zs)\nf(1, 0, 0.5)\nf(0, 2, 0.5)\n'],
+	] {
+		v_rc_r, v_out_r, py_rc_r, py_out_r, _ := run_py2v_snippet(root, item[0], item[1])
+		assert py_rc_r == 0, '${item[0]} py: ${py_out_r}'
+		assert v_rc_r == 0, '${item[0]} v: ${v_out_r}'
+		assert v_out_r.trim_space() == py_out_r.trim_space(), '${item[0]} v:\n${v_out_r}\npy:\n${py_out_r}'
+		assert v_out_r.count('PICK_RAN') == 2, '${item[0]} expected 2 PICK_RAN (1 per call): ${v_out_r}'
+	}
+
+	for item in [
+		['complex_pow_captured',
+			'from ctypes import c_int64\ndef pick(w: c_int64) -> c_int64:\n    print("PICK_RAN")\n    return w\ndef f(w: c_int64, a: int, b: float) -> None:\n    zs = [-2.0, 2.0]\n    zs[pick(w)] **= max(a, b)\n    print("AFTER", zs)\nf(0, 0, 0.5)\n'],
+		['complex_pow_direct',
+			'def pick(i: int) -> int:\n    print("PICK_RAN")\n    return i\ndef f(i: int, a: int, b: float) -> None:\n    zs = [-2.0, 2.0]\n    zs[pick(i)] **= max(a, b)\n    print("AFTER", zs)\nf(0, 0, 0.5)\n'],
+		['complex_pow_plain_float_control',
+			'def pick(i: int) -> int:\n    print("PICK_RAN")\n    return i\ndef f(i: int) -> None:\n    zs = [-2.0, 2.0]\n    zs[pick(i)] **= 0.5\n    print("AFTER", zs)\nf(0)\n'],
+	] {
+		v_rc_c, v_out_c, _, _, v_code_c := run_py2v_snippet(root, item[0], item[1])
+		assert v_code_c.contains('py2v_float_pow'), '${item[0]} did not lower through py2v_float_pow:\n${v_code_c}'
+		if item[0] != 'complex_pow_plain_float_control' {
+			pow_pos := v_code_c.index(':= py2v_float_pow') or { -1 }
+			store_pos := v_code_c.index('] = py2v_aug_result') or { -1 }
+			assert pow_pos >= 0 && store_pos > pow_pos, '${item[0]} did not compute py2v_float_pow before list write:\n${v_code_c}'
+		}
+		assert !v_out_c.contains('error:'), '${item[0]} failed compilation instead of runtime stop: ${v_out_c}'
+		assert v_rc_c != 0, '${item[0]} unexpectedly succeeded: ${v_out_c}'
+		assert v_out_c.count('PICK_RAN') == 1, '${item[0]} expected 1 PICK_RAN before runtime stop: ${v_out_c}'
+		assert !v_out_c.contains('AFTER'), '${item[0]} reached AFTER: ${v_out_c}'
+		assert v_out_c.contains('V panic: py2v_unsupported_complex_power:'), '${item[0]} unexpected output: ${v_out_c}'
 	}
 }
 

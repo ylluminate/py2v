@@ -180,6 +180,10 @@ fn (mut t VTranspiler) lower_if_walrus_expr(expr Expr, mut lines []string) Expr 
 	match expr {
 		NamedExpr {
 			value := t.lower_if_walrus_expr(*expr.value, mut lines)
+			if r := t.walrus_number_refusal(NamedExpr{ target: expr.target, value: &value, loc: expr.loc }) {
+				lines << r
+				return Expr(Constant{ value: false })
+			}
 			target := expr.target as Name
 			typ := t.condition_walrus_type(value)
 			if typ != '' {

@@ -1282,21 +1282,24 @@ fn (mut t VTranspiler) integer_helper_declaration(kind string, name string) stri
 				'fn (value Py2vNumber) str() string {\n' +
 				'\treturn match value {\n\t\tf64 { ${float_text}(value) }\n\t\tint { value.str() }\n\t}\n}'
 		}
-		'numeric_subtract' {
-			return 'fn ${name}(a Py2vNumber, b Py2vNumber) Py2vNumber {\n' +
-				'\tif a is int && b is int { return Py2vNumber(a - b) }\n' +
-				'\treturn Py2vNumber(a.as_float() - b.as_float())\n}'
+		'numeric_negate' {
+			return 'fn ${name}(value Py2vNumber, site string) Py2vNumber {\n' +
+				"\tif value is int { if value == min_int { ${failure}(site, 'negation') }; return Py2vNumber(-value) }\n" +
+				'\treturn Py2vNumber(-(value as f64))\n}'
 		}
-		'numeric_add', 'numeric_multiply' {
-			op := if kind == 'numeric_add' { '+' } else { '*' }
-			product := t.runtime_helper_name('integer_mul')
-			integer := if kind == 'numeric_add' {
-				'a + b'
-			} else {
-				"${product}(a, b, site, 'multiplication')"
-			}
-			location := if kind == 'numeric_add' { '' } else { ', site string' }
-			return 'fn ${name}(a Py2vNumber, b Py2vNumber${location}) Py2vNumber {\n' +
+		'numeric_floor_div', 'numeric_mod', 'numeric_power' {
+			op := kind.all_after('numeric_')
+			fop, extra := if op == 'power' { 'float_pow', ' && b >= 0' } else { 'float_${op}', '' }
+			ic, fc := t.runtime_helper_name('integer_${op}'), t.runtime_helper_name(fop)
+			return 'fn ${name}(a Py2vNumber, b Py2vNumber, site string) Py2vNumber {\n' +
+				'\tif a is int && b is int${extra} { return Py2vNumber(${ic}(a, b, site)) }\n' +
+				'\treturn Py2vNumber(${fc}(a.as_float(), b.as_float()))\n}'
+		}
+		'numeric_add', 'numeric_subtract', 'numeric_multiply' {
+			op := ['*', '+', '-'][int(kind.ends_with('add')) + 2 * int(kind.ends_with('act'))]
+			p, mul := t.runtime_helper_name('integer_mul'), kind == 'numeric_multiply'
+			integer := if mul { "${p}(a, b, site, 'multiplication')" } else { 'a ${op} b' }
+			return 'fn ${name}(a Py2vNumber, b Py2vNumber${if mul { ', site string' } else { '' }}) Py2vNumber {\n' +
 				'\tif a is int && b is int { return Py2vNumber(${integer}) }\n' +
 				'\treturn Py2vNumber(a.as_float() ${op} b.as_float())\n}'
 		}
@@ -1354,7 +1357,7 @@ fn (mut t VTranspiler) integer_helper_declaration(kind string, name string) stri
 		}
 		'numeric_as_int' {
 			return 'fn (value Py2vNumber) as_int() int {\n' +
-				'\treturn match value {\n\t\tf64 { int(value) }\n\t\tint { value }\n\t}\n}'
+				"\treturn match value {\n\t\tf64 { if value != value || value < -9223372036854775808.0 || value >= 9223372036854775808.0 { panic('py2v_unsupported_int_format_overflow: float outside V int range') }; int(value) }\n\t\tint { value }\n\t}\n}"
 		}
 		'numeric_compare_from_float' {
 			compare := t.runtime_helper_name('numeric_compare_float')
@@ -3910,6 +3913,9 @@ pub fn (mut t VTranspiler) visit_return(node Return) string {
 		if t.current_return_type == '[]Py2vNumber' && val is List {
 			return 'return ${t.numeric_choice_list(val)}'
 		}
+		if (val is Tuple || val is List) && t.expr_has_number(val) {
+			return t.unsupported_site('mixed_number_return', 'mixed numeric return cannot preserve kind', '')
+		}
 		// A function with an N-tuple return type must return N separate values;
 		// returning the V array literal is not a multi-return.
 		if t.current_return_count > 0 && (val is Tuple || val is List) {
@@ -3924,6 +3930,11 @@ pub fn (mut t VTranspiler) visit_return(node Return) string {
 		}
 		mut prelude := []string{}
 		bound := t.bind_chain_middle(val, mut prelude)
+		ret_typ := t.infer_expr_type(bound)
+		if (ret_typ == 'Py2vNumber' && t.current_return_type !in ['Py2vNumber', '?Py2vNumber'])
+			|| (ret_typ == '[]Py2vNumber' && t.current_return_type != '[]Py2vNumber') {
+			return t.unsupported_site('mixed_number_return', 'mixed numeric return cannot preserve kind', '')
+		}
 		saved_updates := t.integer_update_names
 		t.integer_update_names = t.integer_return_names
 		defer { t.integer_update_names = saved_updates }
@@ -4470,11 +4481,14 @@ fn (mut t VTranspiler) visit_closure_from_funcdef(node FunctionDef, nl_names []s
 		declarations << '${local} ...${typ}'
 	}
 	mut ret := ''
+	t.clear_local_var_types(node.body, params.map(it.arg), node.condition_walrus_names)
 	closure_void := node.is_void || (node.is_generator && !is_gen && node.returns == none
 		&& !body_has_direct_return_value(node.body))
 	if !closure_void && !is_gen {
 		if annotation := node.returns {
 			ret = v_return_type(t.typename_from_annotation(*annotation))
+		} else if !t.emit_pub && stmts_always_return(node.body) && t.all_returns_number(node.body) {
+			ret = 'Py2vNumber'
 		} else {
 			ret = t.map_type(node.v_annotation)
 			if ret == '' || ret == 'auto' { ret = 'Any' }
@@ -5210,6 +5224,7 @@ pub fn (mut t VTranspiler) visit_function_def(node FunctionDef) string {
 		t.generator_aliases.delete(param.arg)
 		t.non_generator_locals[param.arg] = true
 	}
+	t.clear_local_var_types(body_stmts, condition_parameters.map(it.arg), node.condition_walrus_names)
 	t.prescan_generators(body_stmts)
 
 	// Build body
@@ -6113,8 +6128,7 @@ fn (mut t VTranspiler) visit_assignment(node Assign, package_initializer bool) s
 		target := node.targets[0]
 		if target is Name || target is Attribute {
 			rebind := target is Attribute || (target is Name
-				&& (was_bound[target.id] || t.global_vars[target.id]
-					|| target.id in node.redefined_targets))
+				&& t.is_prior_local(target.id, node.redefined_targets, was_bound))
 			stores_word := if target is Name {
 				t.var_types[target.id] == 'u64'
 			} else {
@@ -6168,7 +6182,9 @@ fn (mut t VTranspiler) visit_assignment(node Assign, package_initializer bool) s
 					code := t.numeric_choice_value(value, t.visit_expr(value))
 					dest := t.visit_expr(target)
 					t.var_types[target.id] = 'Py2vNumber'
-					return if rebind { '${dest} = ${code}' } else { 'mut ${dest} := ${code}' }
+					stmt := if rebind { '${dest} = ${code}' } else { 'mut ${dest} := ${code}' }
+					if rebind && dest.starts_with('(*') { return 'unsafe {\n\t${stmt}\n}' }
+					return stmt
 				}
 			}
 		}
@@ -6332,9 +6348,11 @@ fn (mut t VTranspiler) visit_assignment(node Assign, package_initializer bool) s
 				}
 			}
 			if inferred != '' {
-				// A rebinding does not change the declared type of a native Any map.
+				// Rebinding does not widen a native Any map or non-Py2vNumber local.
 				if !(n.id in node.redefined_targets && previous.starts_with('map[')
-					&& previous.ends_with(']Any')) {
+					&& previous.ends_with(']Any'))
+					&& !(t.is_prior_local(n.id, node.redefined_targets, was_bound)
+						&& is_num_type(inferred) && previous != inferred) {
 					t.var_types[n.id] = inferred
 				}
 			}
@@ -6342,7 +6360,8 @@ fn (mut t VTranspiler) visit_assignment(node Assign, package_initializer bool) s
 	}
 
 	mut assigns := []string{}
-	use_temp := node.targets.len > 1 && node.value is Call
+	rhs_val_type := t.infer_expr_type(node.value)
+	use_temp := node.targets.len > 1 && (node.value is Call || rhs_val_type == 'Py2vNumber')
 	assignment_temp := if use_temp { t.new_tmp('assignment') } else { '' }
 
 	// Determine if RHS was an ellipsis so we can append a trailing
@@ -6355,15 +6374,52 @@ fn (mut t VTranspiler) visit_assignment(node Assign, package_initializer bool) s
 		}
 	}
 
+	mut unpack_tmps := []string{}
+	if node.targets.len > 1 && rhs_val_type != 'Py2vNumber' && t.expr_has_number(node.value) {
+		rhs := literal_seq_elts(node.value)
+		mut can_unpack := !use_temp && rhs.len > 0 && !rhs.any(it is Starred)
+			&& node.targets.all(literal_seq_elts(it).len == rhs.len && literal_seq_elts(it).all(it is Name || it is Attribute || (it is Subscript && it.slice !is Slice)))
+		for i := 0; can_unpack && i < rhs.len; i++ {
+			elt, et := rhs[i], t.infer_expr_type(rhs[i])
+			can_unpack = !(t.expr_has_number(elt) && et != 'Py2vNumber') && !et.contains('map[')
+				&& elt !is Dict && elt !is DictComp && elt !is Set && elt !is SetComp
+				&& (!(et.trim_left('?').starts_with('[]') || elt is List || elt is ListComp)
+					|| node.targets.all(literal_seq_elts(it)[i] is Name
+						&& !(literal_seq_elts(it)[i] as Name).is_mutable
+						&& !t.is_prior_local((literal_seq_elts(it)[i] as Name).id, node.redefined_targets, was_bound)))
+		}
+		if !can_unpack { return t.refuse_number_store('in chained assignment') }
+		unpack_tmps = rhs.map(t.new_tmp('unpack_elt'))
+		for i, elt in rhs {
+			v := t.visit_expr(elt)
+			val := if v.contains('(*') { 'unsafe {\n\t${v}\n}' } else { v }
+			assigns << '${unpack_tmps[i]} := ${val}'
+		}
+	}
 	if use_temp {
 		assigns << 'mut ${assignment_temp} := ${t.visit_expr(node.value)}'
 	}
 
 	for target in node.targets {
+		lhs_u := literal_seq_elts(target)
+		if refusal := t.check_unpack_number_targets(lhs_u, node.value, node.redefined_targets, was_bound, use_temp) {
+			assigns << refusal
+			continue
+		}
+		if unpack_tmps.len > 0 {
+			for i, st in lhs_u {
+				dst, fresh := t.visit_expr(st), st is Name && st.id != '_' && !t.is_prior_local(st.id, node.redefined_targets, was_bound)
+				if st is Name && st.id != '_' { was_bound[st.id] = true }
+				kw := if fresh && st is Name && st.is_mutable { 'mut ' } else { '' }
+				stmt := '${kw}${dst} ${if fresh { ':=' } else { '=' }} ${unpack_tmps[i]}'
+				assigns << if dst.contains('(*') { 'unsafe { ${stmt} }' } else { stmt }
+			}
+			continue
+		}
 		mut is_redefined := false
 		if target is Name {
 			n := target as Name
-			is_redefined = n.id in node.redefined_targets || (t.global_vars[n.id] or { false })
+			is_redefined = t.is_prior_local(n.id, node.redefined_targets, map[string]bool{})
 			// Rebinding a name that is already a parameter or local of this
 			// function is a reassignment, not a new declaration. V rejects
 			// `x := ...` when `x` is already in scope, and a Python rebinding of
@@ -6376,7 +6432,13 @@ fn (mut t VTranspiler) visit_assignment(node Assign, package_initializer bool) s
 			}
 		}
 
-		value_str := if use_temp {
+		rhs_u := literal_seq_elts(node.value)
+		no_direct := use_temp || lhs_u.len == 0 || rhs_u.len != lhs_u.len || lhs_u.any(it is Starred)
+			|| rhs_u.any(it is Starred) || (node.value is List && target is Tuple && !t.expr_has_number(node.value))
+		rhs_elts := if no_direct { []Expr{} } else { rhs_u }
+		value_str := if rhs_elts.len > 0 {
+			rhs_elts.map(t.visit_expr(it)).join(', ')
+		} else if use_temp {
 			assignment_temp
 		} else if package_initializer && node.value is ListComp {
 			t.module_string_product(node.value) or { t.visit_expr(node.value) }
@@ -6392,18 +6454,10 @@ fn (mut t VTranspiler) visit_assignment(node Assign, package_initializer bool) s
 			Tuple {
 				// Tuple unpacking
 				elts := target.elts
-
-				// Check for starred unpacking
-				has_starred := elts.any(fn (e Expr) bool {
-					return e is Starred
-				})
-
-				if has_starred {
+				if elts.any(it is Starred) {
 					assigns << t.handle_starred_unpack(elts, value_str)
 				} else {
 					// Check if value is a tuple/list literal with same length - can unpack directly
-					is_tuple_swap := node.value is Tuple
-						&& (node.value as Tuple).elts.len == elts.len
 					mut is_multi_return := node.value is Call
 						&& get_expr_annotation(node.value).starts_with('(')
 					// The callee's own signature says whether V returns multiple values.
@@ -6432,8 +6486,7 @@ fn (mut t VTranspiler) visit_assignment(node Assign, package_initializer bool) s
 								duplicate_names = true
 							}
 							seen_names[st.id] = true
-							if st.id in node.redefined_targets || was_bound[st.id]
-								|| (t.global_vars[st.id] or { false }) {
+							if t.is_prior_local(st.id, node.redefined_targets, was_bound) {
 								bound_names++
 							} else {
 								fresh_names++
@@ -6461,8 +6514,7 @@ fn (mut t VTranspiler) visit_assignment(node Assign, package_initializer bool) s
 								if st.id == '_' {
 									continue
 								}
-								old := st.id in node.redefined_targets || was_bound[st.id]
-									|| (t.global_vars[st.id] or { false })
+								old := t.is_prior_local(st.id, node.redefined_targets, was_bound)
 								if old {
 									assigns << '${t.visit_expr(st)} = ${result_names[i]}'
 								} else {
@@ -6473,7 +6525,7 @@ fn (mut t VTranspiler) visit_assignment(node Assign, package_initializer bool) s
 								assigns << '${t.visit_expr(st)} = ${result_names[i]}'
 							}
 						}
-					} else if is_tuple_swap || is_multi_return {
+					} else if rhs_elts.len > 0 || is_multi_return {
 						// Direct tuple swap: x, y = y, x or a, b, c = 1, 2, 3
 						mut subtargets := []string{}
 						mut any_redefined := elts.len > 0 && elts.all(it is Name && (it.id == '_' || was_bound[it.id]))
@@ -6517,12 +6569,7 @@ fn (mut t VTranspiler) visit_assignment(node Assign, package_initializer bool) s
 						} else {
 							':='
 						}
-						// Strip brackets from value
-						mut val := value_str
-						if val.starts_with('[') && val.ends_with(']') {
-							val = val[1..val.len - 1]
-						}
-						assigns << '${subtargets.join(', ')} ${op} ${val}'
+						assigns << '${subtargets.join(', ')} ${op} ${value_str}'
 					} else {
 						// Unpacking from array/variable - V doesn't support this directly
 						// Generate individual assignments: a := arr[0]; b := arr[1]; c := arr[2]
@@ -6551,27 +6598,17 @@ fn (mut t VTranspiler) visit_assignment(node Assign, package_initializer bool) s
 			List {
 				// List unpacking
 				elts := target.elts
-
-				// Check for starred unpacking
-				has_starred := elts.any(fn (e Expr) bool {
-					return e is Starred
-				})
-
-				if has_starred {
+				if elts.any(it is Starred) {
 					assigns << t.handle_starred_unpack(elts, value_str)
 				} else {
 					// Check if value is a list/tuple literal with same length
-					is_list_literal :=
-						(node.value is List && (node.value as List).elts.len == elts.len)
-							|| (node.value is Tuple && (node.value as Tuple).elts.len == elts.len)
-
-					if is_list_literal {
+					if rhs_elts.len > 0 {
 						mut subtargets := []string{}
 						mut any_redefined := false
 						for st in elts {
 							mut subkw := ''
 							if st is Name {
-								if st.is_mutable && st.id !in node.redefined_targets {
+								if st.is_mutable && st.id != '_' && st.id !in node.redefined_targets {
 									subkw = 'mut '
 								}
 								if st.id in node.redefined_targets {
@@ -6581,11 +6618,7 @@ fn (mut t VTranspiler) visit_assignment(node Assign, package_initializer bool) s
 							subtargets << '${subkw}${t.visit_expr(st)}'
 						}
 						op := if is_redefined || any_redefined { '=' } else { ':=' }
-						mut val := value_str
-						if val.starts_with('[') && val.ends_with(']') {
-							val = val[1..val.len - 1]
-						}
-						assigns << '${subtargets.join(', ')} ${op} ${val}'
+						assigns << '${subtargets.join(', ')} ${op} ${value_str}'
 					} else {
 						// Unpacking from array/variable - generate individual assignments
 						tmp_var := t.new_tmp('unpack')
@@ -6608,9 +6641,17 @@ fn (mut t VTranspiler) visit_assignment(node Assign, package_initializer bool) s
 				}
 			}
 			Subscript, Attribute {
+				if is_num_type(t.infer_expr_type(node.value)) {
+					assigns << t.refuse_number_store('cannot preserve kind in a typed field or element')
+					continue
+				}
 				assigns << '${t.visit_expr(target)} = ${value_str}'
 			}
 			Name {
+				if is_redefined && is_num_type(rhs_val_type) && t.var_types[target.id] != rhs_val_type {
+					assigns << t.refuse_number_store('cannot widen an already-typed local')
+					continue
+				}
 				needs_mut := target.is_mutable || (t.extra_mut_vars[target.id] or { false })
 				kw := if needs_mut && !is_redefined { 'mut ' } else { '' }
 				op := if is_redefined { '=' } else { ':=' }
@@ -6631,12 +6672,61 @@ fn (mut t VTranspiler) visit_assignment(node Assign, package_initializer bool) s
 	}
 
 	code := assigns.join('\n')
-	for target in node.targets {
-		if target is Name && (t.local_idents[target.id] or { '' }).starts_with('(*') {
-			return 'unsafe {\n${t.indent_code(code, 1)}\n}'
+	mut cap_names, mut cap_nl := map[string]bool{}, map[string]bool{}
+	if unpack_tmps.len == 0 { collect_local_targets(node.targets, true, mut cap_names, mut cap_nl) }
+	has_cap := cap_names.keys().any((t.local_idents[it] or { '' }).starts_with('(*'))
+	return if has_cap { 'unsafe {\n${t.indent_code(code, 1)}\n}' } else { code }
+}
+
+fn literal_seq_elts(expr Expr) []Expr {
+	if expr is Tuple { return expr.elts }
+	if expr is List { return expr.elts }
+	return []Expr{}
+}
+
+fn is_num_type(typ string) bool {
+	return typ in ['Py2vNumber', '[]Py2vNumber']
+}
+
+fn (mut t VTranspiler) expr_has_number(expr Expr) bool {
+	return is_num_type(t.infer_expr_type(expr)) || literal_seq_elts(expr).any(t.expr_has_number(it))
+		|| (expr is Call && expr.args.len == 1 && expr.func is Attribute && expr.func.attr == 'box' && expr.func.value is Name && (expr.func.value as Name).id == 'pyrt' && !t.is_bound_in_scope('pyrt') && !(t.global_vars['pyrt'] or { false })
+			&& t.infer_expr_type(expr.args[0]) != 'Py2vNumber' && t.expr_has_number(expr.args[0]))
+}
+
+fn (t &VTranspiler) is_prior_local(name string, redefined []string, was_bound map[string]bool) bool {
+	return name in redefined || was_bound[name] || (t.global_vars[name] or { false }) || (t.local_idents[name] or { '' }).starts_with('(*')
+}
+
+fn (mut t VTranspiler) refuse_number_store(reason string) string {
+	return t.unsupported_site('mixed_number_store', 'mixed numeric value ${reason}', '')
+}
+
+fn (mut t VTranspiler) check_unpack_number_targets(elts []Expr, value Expr, redefined []string, was_bound map[string]bool, use_temp bool) ?string {
+	if elts.len == 0 { return none }
+	rhs := literal_seq_elts(value)
+	if use_temp || elts.any(it is Starred) || rhs.any(it is Starred) || rhs.len != elts.len {
+		if t.expr_has_number(value) || elts.any(it is Name && is_num_type(t.var_types[(it as Name).id])) {
+			return t.refuse_number_store('cannot preserve kind in unpacked target')
 		}
+		return none
 	}
-	return code
+	for i, st in elts {
+		rv_typ := t.infer_expr_type(rhs[i])
+		st_typ := if st is Name { t.var_types[st.id] } else { '' }
+		rv_num, st_num := is_num_type(rv_typ), is_num_type(st_typ)
+		if !rv_num && !st_num {
+			if t.expr_has_number(rhs[i]) { return t.refuse_number_store('unpacked target') }
+			continue
+		}
+		if st !is Name { return t.refuse_number_store('in a typed field or element') }
+		if st.id == '_' { continue }
+		if (rv_num && st_num && rv_typ != st_typ) || (rv_num != st_num && (st_num || t.is_prior_local(st.id, redefined, was_bound))) {
+			return t.refuse_number_store('cannot widen or retype an already-typed local')
+		}
+		t.var_types[st.id] = rv_typ
+	}
+	return none
 }
 
 // handle_starred_unpack handles starred unpacking in assignments
@@ -6800,49 +6890,55 @@ fn (mut t VTranspiler) captured_aug_assign(node AugAssign, op_type string) strin
 			lines << "pyrt.setattr(${receiver}, '${attr.attr}', pyrt.modulo(${old}, pyrt.box(${t.visit_expr(node.value)}))) or { pyrt.fail(err) }"
 			return lines.join('\n')
 		}
-		lines << 'mut ${receiver} := &(${t.visit_expr(*attr.value)})'
+		r, is_ref := t.visit_expr(*attr.value), t.infer_expr_type(*attr.value).starts_with('&')
+		lines << if is_ref { 'mut ${receiver} := ${r}' } else { 'mut ${receiver} := &(${r})' }
 		target = '${receiver}.${target.all_after_last('.')}'
 	} else if node.target !is Name {
 		return 'py2v_unsupported_modulo_assignment_target()'
 	}
-	old := t.new_tmp('old')
-	shared_add := op_type == 'Add' && t.infer_expr_type(*node.target).starts_with('&pyrt.ListRef[')
+	old, left_type, right_type := t.new_tmp('old'), t.infer_expr_type(*node.target), t.infer_expr_type(node.value)
+	shared_add := op_type == 'Add' && left_type.starts_with('&pyrt.ListRef[')
 	lines << '${if shared_add { 'mut ' } else { '' }}${old} := ${target}'
-	mut value := t.visit_expr(node.value)
-	right_type := t.infer_expr_type(node.value)
-	right_as_float := right_type == 'Py2vNumber'
-		&& (t.infer_expr_type(*node.target) == 'f64'
-			|| (op_type == 'Div' && t.aug_target_type(*node.target) in ['f64', 'float']))
-	if right_as_float {
-		t.runtime_helper('numeric_as_float')
-		value = '${as_receiver(value)}.as_float()'
-	}
-	if shared_add {
-		lines << t.push_items('${old}.items', value)
+	if (left_type == 'Py2vNumber' && is_number_scalar(right_type))
+		|| (left_type in ['f64', 'float'] && right_type == 'Py2vNumber') {
+		lhs_e, rhs_e := Expr(Name{ id: old }), node.value
+		t.var_types[old] = left_type
+		syn := BinOp{ left: &lhs_e, op: node.op, right: &rhs_e, loc: node.loc }
+		rhs := t.visit_binop(syn)
+		val := if left_type == 'Py2vNumber' { t.numeric_choice_value(syn, rhs) } else { rhs }
+		result := t.new_tmp('aug_result')
+		lines << '${result} := ${val}\n${target} = ${result}'
+	} else if shared_add {
+		lines << t.push_items('${old}.items', t.visit_expr(node.value))
 		lines << '${target} = ${old}'
 	} else if op_type == 'Mod' {
-		result := t.new_tmp('aug_result')
-		lines << '${result} := ${t.modulo_expression(*node.target, node.value, old, value, node.loc)}'
+		val, result := t.visit_expr(node.value), t.new_tmp('aug_result')
+		lines << '${result} := ${t.modulo_expression(*node.target, node.value, old, val, node.loc)}'
 		lines << '${target} = ${result}'
 	} else if op_type == 'Div' && t.aug_target_type(*node.target) in ['f64', 'float']
 		&& (right_type in ['f64', 'float', 'Py2vNumber', ''] || is_v_int_type(right_type))
 		&& !t.nonzero_divisor(node.value) && !t.nonzero_sum(node.value) {
+		val := t.visit_expr(node.value)
 		divisor := if right_type in ['f64', 'float', 'Py2vNumber'] {
-			value
+			val
 		} else {
-			as_f64_argument(right_type, value)
+			as_f64_argument(right_type, val)
 		}
 		result := t.new_tmp('aug_result')
 		lines << '${result} := ${t.runtime_helper('true_div')}(${old}, ${divisor})'
 		lines << '${target} = ${result}'
 	} else {
-		lines << t.visit_aug_assign_once(node, op_type, target, value, old, right_as_float)
+		lines << t.visit_aug_assign_once(node, op_type, target, t.visit_expr(node.value), old, false)
 	}
-	code := lines.join('\n')
-	if node.target is Name && target.starts_with('(*') {
-		return 'unsafe {\n${t.indent_code(code, 1)}\n}'
-	}
-	return code
+	return t.wrap_capture(node.target is Name && target.starts_with('(*'), lines.join('\n'))
+}
+
+fn (t &VTranspiler) wrap_capture(target_cap bool, code string) string {
+	if !target_cap { return code }
+	if !code.contains('unsafe {') { return 'unsafe {\n${t.indent_code(code, 1)}\n}' }
+	mut ls := code.split('\n')
+	ls[ls.len - 1] = 'unsafe { ${ls.last()} }'
+	return ls.join('\n')
 }
 
 // augmented_list_owner finds the stable reference behind a shared list's items.
@@ -6854,6 +6950,49 @@ fn (mut t VTranspiler) augmented_list_owner(container Expr) ?Expr {
 	return none
 }
 
+fn (mut t VTranspiler) aug_pure(e Expr) bool {
+	return match e {
+		Name, Constant { true }
+		Attribute { e.api == '' && t.aug_pure(*e.value) }
+		Subscript { t.aug_pure(*e.value) && t.aug_pure(*e.slice) }
+		UnaryOp { t.has_builtin_type(*e.operand) && t.aug_pure(*e.operand) }
+		BinOp {
+			e.op !is MatMult && [*e.left, *e.right].all(t.has_builtin_type(it) && t.aug_pure(it))
+		}
+		IfExp { t.has_builtin_type(*e.test) && [*e.test, *e.body, *e.orelse].all(t.aug_pure(it)) }
+		Call {
+			e.func is Name && e.func.id in ['min', 'max', 'abs'] && e.keywords.len == 0 && e.func.id !in t.module_functions && !t.is_bound_in_scope(e.func.id) && e.args.all(is_number_scalar(t.infer_expr_type(it)) && t.aug_pure(it))
+		}
+		else { false }
+	}
+}
+
+fn (mut t VTranspiler) stable_aug_target(target Expr, rhs Expr) bool {
+	base := match target {
+		Name { return true }
+		Subscript, Attribute { *target.value }
+		else { return false }
+	}
+	if target is Subscript && t.augmented_list_owner(base) != none { return true }
+	if base !is Name { return false }
+	mut wr, mut nl := map[string]bool{}, map[string]bool{}
+	collect_local_targets(if target is Subscript { [rhs, *target.slice] } else { [rhs] }, false, mut wr, mut nl)
+	return base.id !in wr && base.id !in t.nonlocal_captured_vars && base.id !in t.global_vars
+		&& !(t.local_idents[base.id] or { '' }).starts_with('(*')
+}
+
+fn (mut t VTranspiler) aug_target(e Expr) string {
+	if e is Attribute { return '${t.aug_target(*e.value)}.${t.visit_expr(e).all_after_last('.')}' }
+	if e !is Subscript { return t.visit_expr(e) }
+	v, i, st := t.aug_target(*e.value), t.visit_expr(*e.slice), t.infer_expr_type(*e.slice)
+	if t.emitted_type(*e.value).starts_with('map[') || e.key_read != '' || st == 'string' {
+		return '${v}[${t.map_read(e, 'map_key', v, i)}]'
+	}
+	if e.slice is Constant && st == 'int' { return '${v}[${i}]' }
+	idx := if e.slice is Name || e.slice is Constant { i } else { '(${i})' }
+	return '${v}[${t.aug_subscript_index(v, idx, *e.slice)}]'
+}
+
 // visit_aug_assign emits V code for an AugAssign statement.
 pub fn (mut t VTranspiler) visit_aug_assign(node AugAssign) string {
 	if t.has_u64_bits(node.target) || t.has_u64_bits(node.value) {
@@ -6863,8 +7002,29 @@ pub fn (mut t VTranspiler) visit_aug_assign(node AugAssign) string {
 	if t.proven_counter_step != '' && t.proven_counter_step == node.loc.str() {
 		return '${t.visit_expr(*node.target)} += 1'
 	}
-	left_type := t.infer_expr_type(*node.target)
-	right_type := t.infer_expr_type(node.value)
+	left_type, right_type := t.infer_expr_type(*node.target), t.infer_expr_type(node.value)
+	num_op := op_type in ['Add', 'Sub', 'Mult', 'Div', 'Mod', 'FloorDiv', 'Pow']
+	f64_num := num_op && left_type in ['f64', 'float'] && right_type == 'Py2vNumber'
+	if f64_num && node.target is Name && op_type in ['Add', 'Sub', 'Mult'] && t.aug_pure(node.value) {
+		target, rhs := t.visit_expr(Expr(node.target)), t.visit_expr(node.value)
+		t.runtime_helper('numeric_as_float')
+		if target.starts_with('(*') && rhs.contains('unsafe {') {
+			tmp := t.new_tmp('aug_val')
+			return '${tmp} := ${as_receiver(rhs)}.as_float()\nunsafe { ${target} ${op_to_symbol(op_type)}= ${tmp} }'
+		}
+		return t.wrap_capture(target.starts_with('(*'), '${target} ${op_to_symbol(op_type)}= ${as_receiver(rhs)}.as_float()')
+	}
+	if (node.target is Name && left_type == 'Py2vNumber' && is_number_scalar(right_type) && num_op)
+		|| (f64_num && t.stable_aug_target(*node.target, node.value)) {
+		return t.captured_aug_assign(node, op_type)
+	}
+	if f64_num && t.aug_pure(*node.target) && t.aug_pure(node.value) {
+		target, old, rhs_e := t.aug_target(*node.target), t.new_tmp('old'), node.value
+		lhs_e := Expr(Name{ id: old })
+		t.var_types[old] = left_type
+		return '${old} := ${target}\n${target} = ${t.visit_binop(BinOp{ left: &lhs_e, op: node.op, right: &rhs_e, loc: node.loc })}'
+	}
+	if 'Py2vNumber' in [left_type, right_type] { return t.refuse_number_store('aug') }
 	native := op_type in ['Add', 'Sub', 'Mult', 'FloorDiv', 'Pow', 'LShift', 'RShift']
 		&& (native_integer_type(left_type) || native_integer_type(right_type))
 		&& may_use_native_integer(left_type) && may_use_native_integer(right_type)
@@ -6912,14 +7072,7 @@ pub fn (mut t VTranspiler) visit_aug_assign(node AugAssign) string {
 		*node.target
 	}
 	target := t.visit_expr(target_node)
-	mut val := t.visit_expr(node.value)
-	right_as_float := right_type == 'Py2vNumber'
-		&& (left_type == 'f64'
-			|| (op_type == 'Div' && t.aug_target_type(*node.target) in ['f64', 'float']))
-	if right_as_float {
-		t.runtime_helper('numeric_as_float')
-		val = '${as_receiver(val)}.as_float()'
-	}
+	val := t.visit_expr(node.value)
 	mut old := target
 	if native && rhs_can_run_code {
 		old = t.new_tmp('old')
@@ -6933,7 +7086,7 @@ pub fn (mut t VTranspiler) visit_aug_assign(node AugAssign) string {
 		}
 		'${target} = ${t.runtime_helper('true_div')}(${old}, ${divisor})'
 	} else {
-		t.visit_aug_assign_once(node, op_type, target, val, old, right_as_float)
+		t.visit_aug_assign_once(node, op_type, target, val, old, false)
 	}
 	if node.target is Name && target.starts_with('(*') {
 		code = 'unsafe {\n${t.indent_code(code, 1)}\n}'
@@ -7036,7 +7189,7 @@ fn (mut t VTranspiler) runs_no_code(e Expr) bool {
 
 fn (mut t VTranspiler) has_builtin_type(e Expr) bool {
 	return t.infer_expr_type(e) in ['int', 'i8', 'i16', 'i64', 'u8', 'u16', 'u32', 'u64', 'f32',
-		'f64', 'bool', 'string']
+		'f64', 'bool', 'string', 'Py2vNumber']
 }
 
 // index_once returns `target` with every subscript index and slice bound that is not a
@@ -7296,6 +7449,9 @@ pub fn (mut t VTranspiler) visit_ann_assign(node AnnAssign) string {
 	}
 
 	if val := node.value {
+		if t.expr_has_number(val) && type_str != '' && !is_num_type(type_str.trim_left('?')) {
+			return t.refuse_number_store('cannot preserve kind in an annotated target')
+		}
 		if is_wide_container_type(type_str) {
 			return '${kw}${target} ${op} ${t.refuse_wide('unsigned values in containers are unsupported')}'
 		}
@@ -9003,6 +9159,7 @@ fn (mut t VTranspiler) visit_if_chain(node If, is_elif bool) string {
 	if node.test is NamedExpr && !is_elif && (node.test as NamedExpr).hoist
 		&& !t.lower_this_condition(node) {
 		ne := node.test as NamedExpr
+		if r := t.walrus_number_refusal(ne) { return r }
 		target := t.visit_expr(ne.target)
 		// Record the name's type as visit_assign does for `name = value`.
 		inferred := t.infer_expr_type(ne.value)
@@ -10898,10 +11055,107 @@ fn mixes_and_or(p int, prec int) bool {
 	return p in [1, 2] && prec in [1, 2] && p != prec
 }
 
+fn collect_local_targets[T](node T, bind bool, mut assigned map[string]bool, mut nonlocals map[string]bool) {
+	mut b := bind
+	$if T is FunctionDef || T is AsyncFunctionDef || T is ClassDef || T is Lambda {
+		$if T !is Lambda {
+			assigned[node.name] = true
+		}
+		return
+	} $else $if T is Name {
+		if b { assigned[node.id] = true }
+		return
+	} $else $if T is Global || T is Nonlocal {
+		for n in node.names { nonlocals[n] = true }
+		return
+	} $else $if T is Comprehension {
+		collect_local_targets(node.iter, false, mut assigned, mut nonlocals)
+		collect_local_targets(node.ifs, false, mut assigned, mut nonlocals)
+		return
+	} $else $if T is Attribute || T is Subscript {
+		b = false
+	} $else $if T is Assign {
+		collect_local_targets(node.targets, true, mut assigned, mut nonlocals)
+	} $else $if T is AnnAssign || T is AugAssign || T is NamedExpr || T is For {
+		collect_local_targets(*node.target, true, mut assigned, mut nonlocals)
+	} $else $if T is WithItem {
+		collect_local_targets(node.optional_vars, true, mut assigned, mut nonlocals)
+	} $else $if T is ExceptHandler || T is MatchAs || T is MatchStar {
+		assigned[node.name or { '' }] = true
+	} $else $if T is MatchMapping {
+		assigned[node.rest or { '' }] = true
+	}
+	$if T is $option {
+		if val := node { collect_local_targets(val, b, mut assigned, mut nonlocals) }
+	} $else $if T is $pointer {
+		collect_local_targets(*node, b, mut assigned, mut nonlocals)
+	} $else $if T is $array {
+		for item in node { collect_local_targets(item, b, mut assigned, mut nonlocals) }
+	} $else $if T is $sumtype {
+		$for v in T.variants {
+			if node is v { collect_local_targets(node, b, mut assigned, mut nonlocals) }
+		}
+	} $else $if T is $struct {
+		$for f in T.fields {
+			collect_local_targets(node.$(f.name), b, mut assigned, mut nonlocals)
+		}
+	}
+}
+
+fn (mut t VTranspiler) clear_local_var_types(stmts []Stmt, keep []string, walrus []string) {
+	mut assigned, mut nonlocals := map[string]bool{}, map[string]bool{}
+	collect_local_targets(stmts, false, mut assigned, mut nonlocals)
+	for w in walrus { assigned[w] = true }
+	for name, _ in assigned {
+		if name != '' && name !in nonlocals && name !in keep { t.var_types.delete(name) }
+	}
+}
+
+fn stmts_always_return(stmts []Stmt) bool {
+	return stmts.len > 0 && (stmts.last() is Return || (stmts.last() is If && (stmts.last() as If).orelse.len > 0 && stmts_always_return((stmts.last() as If).body) && stmts_always_return((stmts.last() as If).orelse)))
+}
+
+fn (mut t VTranspiler) all_returns_number(stmts []Stmt) bool {
+	for s in stmts {
+		if !match s {
+			Return { t.infer_expr_type(s.value or { return false }) == 'Py2vNumber' }
+			If, For, While { t.all_returns_number(s.body) && t.all_returns_number(s.orelse) }
+			With { t.all_returns_number(s.body) }
+			Try {
+				[s.body, s.orelse, s.finalbody, ...s.handlers.map(it.body)].all(t.all_returns_number(it))
+			}
+			Match { s.cases.all(t.all_returns_number(it.body)) }
+			else { true }
+		} {
+			return false
+		}
+	}
+	return true
+}
+
+fn num_float(typ string, code string, cast bool) string {
+	if typ == 'Py2vNumber' { return '${as_receiver(code)}.as_float()' }
+	return if cast { 'f64(${code})' } else { code }
+}
+
+fn is_number_scalar(typ string) bool {
+	return typ in ['int', 'f64', 'float', 'Py2vNumber']
+}
+
+fn number_operands(expr BinOp, left string, right string) bool {
+	return 'Py2vNumber' in [left, right] && (!(expr.op is Mod || expr.op is FloorDiv || expr.op is Pow) || (is_number_scalar(left) && is_number_scalar(right)))
+}
+
 // visit_binop emits V code for a binary operation (BinOp).
 pub fn (mut t VTranspiler) visit_binop(node BinOp) string {
 	saved_native := t.extreme_native
-	t.extreme_native = saved_native || node.op is Mod || node.op is FloorDiv
+	if node.op is Mod || node.op is FloorDiv {
+		left_type := t.infer_expr_type(node.left)
+		if !(node.op is Mod && left_type == 'string') {
+			t.extreme_native = saved_native
+				|| !number_operands(node, left_type, t.infer_expr_type(node.right))
+		}
+	}
 	defer { t.extreme_native = saved_native }
 	if t.has_u64_bits(node) || t.has_u64_bits(node.left) || t.has_u64_bits(node.right) {
 		if node.op is BitAnd && (t.word_bound(node.left) != none || t.word_bound(node.right) != none) {
@@ -10943,56 +11197,43 @@ pub fn (mut t VTranspiler) visit_binop(node BinOp) string {
 		WideSink.unapproved
 	}
 	right := t.visit_expr_at(*node.right, right_sink, '')
-	mut op := op_to_symbol(get_op_type(node.op))
+	op_type := get_op_type(node.op)
+	mut op := op_to_symbol(op_type)
 	if node.op is Pow && t.infer_expr_type(node.left) == 'Py2vNumber'
 		&& t.infer_expr_type(node.right) in ['f64', 'float'] {
 		t.runtime_helper('numeric_as_float')
 		return t.float_power(*node.left, *node.right, '${as_receiver(left)}.as_float()', right)
 	}
-	if node.op is Add || node.op is Sub || node.op is Mult || node.op is Div {
-		left_type := t.infer_expr_type(node.left)
-		right_type := t.infer_expr_type(node.right)
-		if left_type == 'Py2vNumber' || right_type == 'Py2vNumber' {
-			if node.op is Div {
-				t.runtime_helper('numeric_as_float')
-				lhs := if left_type == 'Py2vNumber' {
-					'${as_receiver(left)}.as_float()'
-				} else {
-					'f64(${left})'
+	if op_type in ['Add', 'Sub', 'Mult', 'Div', 'Mod', 'FloorDiv', 'Pow'] {
+		left_type, right_type := t.infer_expr_type(node.left), t.infer_expr_type(node.right)
+		if number_operands(node, left_type, right_type) {
+			t.runtime_helper('numeric_as_float')
+			floating := left_type in ['f64', 'float'] || right_type in ['f64', 'float']
+			if op_type in ['Div', 'FloorDiv', 'Mod', 'Pow'] {
+				op_name, helper := match node.op {
+					Mod { 'mod', 'float_mod' }
+					FloorDiv { 'floor_div', 'float_floor_div' }
+					Pow { 'power', 'float_pow' }
+					else { '', 'true_div' }
 				}
-				rhs := if right_type == 'Py2vNumber' {
-					'${as_receiver(right)}.as_float()'
-				} else {
-					'f64(${right})'
+				if op_name != '' && !floating {
+					t.runtime_helper(helper)
+					t.require_integer_helper(op_name)
+					return '${t.runtime_helper('numeric_${op_name}')}(${t.numeric_choice_value(*node.left, left)}, ${t.numeric_choice_value(*node.right, right)}, ${t.integer_site(node.loc)})'
 				}
-				return '${t.runtime_helper('true_div')}(${lhs}, ${rhs})'
+				return '${t.runtime_helper(helper)}(${num_float(left_type, left, true)}, ${num_float(right_type, right, true)})'
 			}
-			if left_type in ['f64', 'float'] || right_type in ['f64', 'float'] {
-				t.runtime_helper('numeric_as_float')
+			if floating {
 				prec := v_prec(op)
-				lhs := if left_type == 'Py2vNumber' {
-					'${as_receiver(left)}.as_float()'
-				} else {
-					left
-				}
-				rhs := if right_type == 'Py2vNumber' {
-					'${as_receiver(right)}.as_float()'
-				} else {
-					right
-				}
-				return '${paren_left(lhs, prec)} ${op} ${paren_right(rhs, prec)}'
+				return '${paren_left(num_float(left_type, left, false), prec)} ${op} ${paren_right(num_float(right_type, right, false), prec)}'
 			}
-			if node.op is Sub || node.op is Add || node.op is Mult {
-				lhs := t.numeric_choice_value(*node.left, left)
-				rhs := t.numeric_choice_value(*node.right, right)
-				t.runtime_helper('numeric_as_float')
-				if node.op is Mult {
-					t.require_integer_helper('mul')
-					return '${t.runtime_helper('numeric_multiply')}(${lhs}, ${rhs}, ${t.integer_site(node.loc)})'
-				}
-				helper := if node.op is Add { 'numeric_add' } else { 'numeric_subtract' }
-				return '${t.runtime_helper(helper)}(${lhs}, ${rhs})'
+			lhs, rhs := t.numeric_choice_value(*node.left, left), t.numeric_choice_value(*node.right, right)
+			if node.op is Mult {
+				t.require_integer_helper('mul')
+				return '${t.runtime_helper('numeric_multiply')}(${lhs}, ${rhs}, ${t.integer_site(node.loc)})'
 			}
+			helper := if node.op is Add { 'numeric_add' } else { 'numeric_subtract' }
+			return '${t.runtime_helper(helper)}(${lhs}, ${rhs})'
 		}
 	}
 
@@ -11726,14 +11967,19 @@ pub fn (mut t VTranspiler) visit_unaryop(node UnaryOp) string {
 	}
 	op := op_to_symbol(get_unary_op_type(node.op))
 	saved_native := t.extreme_native
-	t.extreme_native = saved_native || node.op is USub
+	if node.op is USub {
+		t.extreme_native = saved_native || t.infer_expr_type(*node.operand) != 'Py2vNumber'
+	}
 	defer { t.extreme_native = saved_native }
 	operand := t.visit_expr(node.operand)
-	if node.op is USub {
-		typ := t.infer_expr_type(*node.operand)
-		if native_integer_type(typ) && typ !in ['int', 'i64'] {
-			return '-int(${operand})'
-		}
+	typ := if node.op is UAdd || node.op is USub { t.infer_expr_type(*node.operand) } else { '' }
+	if node.op is UAdd && typ == 'Py2vNumber' { return operand }
+	if node.op is USub && typ == 'Py2vNumber' {
+		t.runtime_helper('integer_overflow')
+		return '${t.runtime_helper('numeric_negate')}(${operand}, ${t.integer_site(node.loc)})'
+	}
+	if node.op is USub && native_integer_type(typ) && typ !in ['int', 'i64'] {
+		return '-int(${operand})'
 	}
 	// A prefix binds tighter than any binary operator, so an operand that binds less tightly
 	// than a prefix is wrapped (`-(a + b)`, `!(a == b)`, `+(a > b)`), as is every BinOp and,
@@ -16986,6 +17232,14 @@ pub fn (mut t VTranspiler) visit_joined_str(node JoinedStr) string {
 	return "'${inner}'"
 }
 
+fn (mut t VTranspiler) walrus_number_refusal(node NamedExpr) ?string {
+	if is_num_type(t.infer_expr_type(node.value))
+		|| (node.target is Name && is_num_type(t.var_types[node.target.id])) {
+		return t.refuse_number_store('cannot preserve kind in walrus assignment')
+	}
+	return none
+}
+
 // visit_named_expr handles NamedExpr (walrus operator) usage.
 // V has no assignment expression. Update a previously bound name through a
 // helper that yields the assigned value, preserving surrounding evaluation order.
@@ -16993,6 +17247,7 @@ pub fn (mut t VTranspiler) visit_named_expr(node NamedExpr) string {
 	if t.has_wide_destination(node.target) {
 		return t.refuse_wide('unsigned storage requires a single scalar assignment')
 	}
+	if r := t.walrus_number_refusal(node) { return r }
 	target := t.visit_expr(node.target)
 	value := t.visit_expr(node.value)
 	if node.target is Name && t.is_bound_in_scope(node.target.id) {
@@ -17075,6 +17330,10 @@ fn (mut t VTranspiler) collect_walrus_assigns(e Expr) ([]string, string) {
 fn (mut t VTranspiler) extract_walrus_from_expr(e Expr, mut assigns []string) string {
 	match e {
 		NamedExpr {
+			if r := t.walrus_number_refusal(e) {
+				assigns << r
+				return 'false'
+			}
 			tgt := t.visit_expr(e.target)
 			val := t.visit_expr(e.value)
 			assigns << '${tgt} := ${val}'
@@ -17233,6 +17492,7 @@ fn (mut t VTranspiler) comprehension_element_lines(elt Expr) []string {
 		target_expr := *ne.target
 		if target_expr is Name && !contains_condition_walrus(*ne.value)
 			&& count_condition_walruses(elt) == 1 {
+			if r := t.walrus_number_refusal(ne) { return [r] }
 			target := t.visit_expr(target_expr)
 			value := t.visit_expr(*ne.value)
 			element := t.visit_expr(elt).replace(t.visit_named_expr(ne), target)
@@ -17283,6 +17543,7 @@ fn (mut t VTranspiler) extract_walrus_parts(test Expr) []string {
 		cmp := test as Compare
 		if cmp.left is NamedExpr {
 			ne := cmp.left as NamedExpr
+			if r := t.walrus_number_refusal(ne) { return [r, 'false'] }
 			target := t.visit_expr(ne.target)
 			value := t.visit_expr(ne.value)
 			if ne.target is Name {
@@ -18372,6 +18633,12 @@ fn (mut t VTranspiler) infer_expr_type(expr Expr) string {
 			// Check if it's a function name - return its return type
 			return t.func_return_types[expr.id]
 		}
+		UnaryOp {
+			if (expr.op is UAdd || expr.op is USub) && t.infer_expr_type(*expr.operand) == 'Py2vNumber' {
+				return 'Py2vNumber'
+			}
+			return get_expr_annotation(expr)
+		}
 		BinOp {
 			if expr.list_items != '' {
 				return t.concat_type(expr)
@@ -18385,8 +18652,8 @@ fn (mut t VTranspiler) infer_expr_type(expr Expr) string {
 			if expr.op is Div && (left_type == 'Py2vNumber' || right_type == 'Py2vNumber') {
 				return 'f64'
 			}
-			if (expr.op is Sub || expr.op is Add || expr.op is Mult)
-				&& (left_type == 'Py2vNumber' || right_type == 'Py2vNumber') {
+			if get_op_type(expr.op) in ['Add', 'Sub', 'Mult', 'Mod', 'FloorDiv', 'Pow']
+				&& number_operands(expr, left_type, right_type) {
 				return if left_type in ['float', 'f64'] || right_type in ['float', 'f64'] {
 					'f64'
 				} else {
@@ -18426,7 +18693,6 @@ fn (mut t VTranspiler) infer_expr_type(expr Expr) string {
 					return 'Py2vNumber'
 				}
 				if t.sum_may_return_integer_zero(expr) { return 'Py2vNumber' }
-				if t.extreme_choice(expr) == 'number' { return 'Py2vNumber' }
 				if expr.func.id == 'sum' && expr.args.len > 0 && 'sum' !in t.module_functions
 					&& !t.is_bound_in_scope('sum') {
 					kind := python_numeric_arg_list_kind(t, expr.args[0])
@@ -18444,6 +18710,7 @@ fn (mut t VTranspiler) infer_expr_type(expr Expr) string {
 					return '[]Py2vNumber'
 				}
 				if t.numeric_scalar_results[expr.func.id] { return 'Py2vNumber' }
+				if t.extreme_choice(expr) == 'number' { return 'Py2vNumber' }
 				if expr.func.id == 'abs' && expr.args.len == 1 && t.infer_expr_type(expr.args[0]) == 'Py2vNumber' {
 					return 'Py2vNumber'
 				}
@@ -18554,6 +18821,7 @@ fn (mut t VTranspiler) infer_expr_type(expr Expr) string {
 			}
 			// Infer list type from elements
 			lst := expr as List
+			if lst.elts.any(t.infer_expr_type(it) == 'Py2vNumber') { return '[]Py2vNumber' }
 			if lst.elts.len > 0 {
 				elem_type := t.infer_expr_type(lst.elts[0])
 				if elem_type.len > 0 {
@@ -18594,7 +18862,7 @@ fn (mut t VTranspiler) infer_expr_type(expr Expr) string {
 			return ''
 		}
 		ListComp {
-			if expr.elt is IfExp && t.is_numeric_choice(expr.elt) {
+			if (expr.elt is IfExp && t.is_numeric_choice(expr.elt)) || t.listcomp_returns_number(expr) {
 				return '[]Py2vNumber'
 			}
 			if expr.generators.len > 0 && expr.generators[0].nested_scope != '' {
@@ -18647,6 +18915,16 @@ fn (mut t VTranspiler) infer_expr_type(expr Expr) string {
 			return ''
 		}
 	}
+}
+
+fn (mut t VTranspiler) listcomp_returns_number(expr ListComp) bool {
+	mut shadowed, mut nl := map[string]bool{}, map[string]bool{}
+	collect_local_targets(expr.generators.map(*it.target), true, mut shadowed, mut nl)
+	collect_local_targets(expr, false, mut shadowed, mut nl)
+	saved := t.var_types.clone()
+	defer { t.var_types = saved }
+	for name, _ in shadowed { t.var_types.delete(name) }
+	return expr.generators.len > 0 && t.infer_expr_type(*expr.elt) == 'Py2vNumber'
 }
 
 // Infer the element type of an iterable expression (for loop variable typing)

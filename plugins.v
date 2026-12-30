@@ -304,6 +304,12 @@ fn visit_print(mut t VTranspiler, node Call, args []string) (string, bool) {
 				parts << 'pyrt.str(pyrt.tuple_of(${items.join(', ')}))'
 				continue
 			}
+			if !elements.any(it is Starred) && elements.any(t.infer_expr_type(it) == 'Py2vNumber')
+				&& elements.all(is_number_scalar(t.infer_expr_type(it))) {
+				tail := if elements.len == 1 { ',)' } else { ')' }
+				parts << "'(' + [${elements.map(t.numeric_choice_value(it, t.visit_expr(it))).join(', ')}].map(it.str()).join(', ') + '${tail}'"
+				continue
+			}
 		}
 		// Names holding boxed tuple lists need Python repr just like direct comprehensions.
 		if arg is Name && t.var_types[(arg as Name).id] == '[]pyrt.Value' {
@@ -1156,6 +1162,16 @@ fn (mut t VTranspiler) percent_text(expr Expr, code string, spec string) string 
 			t.bool_container_text(expr, code) or { code }
 		}
 	}
+	if t.infer_expr_type(expr) == 'Py2vNumber' && conv.len > 0 {
+		if conv[0] in [`f`, `F`, `e`, `E`, `g`, `G`] {
+			t.runtime_helper('numeric_as_float')
+			return '${as_receiver(code)}.as_float()'
+		}
+		if conv[0] in [`d`, `i`, `u`] {
+			t.runtime_helper('numeric_as_int')
+			return '${as_receiver(code)}.as_int()'
+		}
+	}
 	return code
 }
 
@@ -1203,7 +1219,7 @@ fn visit_max(args []string) (string, bool, string) {
 // extreme_kind: int, float, number (Py2vNumber), wide (other integers) or '' (unknown).
 fn (mut t VTranspiler) extreme_kind(expr Expr) string {
 	if integral_float_rebound(expr) { return 'float' }
-	typ := t.infer_expr_type(expr)
+	typ := t.infer_expr_type(expr).trim_left('?')
 	return match true {
 		expr is Constant && expr.value is bool { '' }
 		typ == 'int' { 'int' }
@@ -1229,7 +1245,9 @@ fn extreme_operands(node Call) []Expr {
 
 // extreme_choice: 'number' for mixed int and float operands, 'refuse' for float and i64/u64/...
 fn (mut t VTranspiler) extreme_choice(node Call) string {
-	if t.extreme_native || node.func !is Name || node.keywords.len > 0 { return '' }
+	if (t.extreme_native && !t.emit_pub) || node.func !is Name || node.keywords.len > 0 {
+		return ''
+	}
 	name := (node.func as Name).id
 	operands := extreme_operands(node)
 	if name !in ['max', 'min'] || name in t.module_functions || t.is_bound_in_scope(name)
@@ -1239,7 +1257,7 @@ fn (mut t VTranspiler) extreme_choice(node Call) string {
 	kinds := operands.map(t.extreme_kind(it))
 	return if '' in kinds || kinds.all(it in ['int', 'wide']) || kinds.all(it == 'float') {
 		''
-	} else if 'wide' in kinds {
+	} else if 'wide' in kinds || t.emit_pub {
 		'refuse'
 	} else {
 		'number'
