@@ -13,18 +13,14 @@ fn reply(text string) []&mcptypes.TextContent {
 }
 
 fn describe() &mcptypes.Tool {
-	return mcptypes.new_tool(
-		name:         'echo'
-		description:  'Echo a word'
-		input_schema: pyrt.box({
-			'type':       pyrt.box('object')
-			'properties': pyrt.box(map[string]Any{
-				'word': pyrt.box(map[string]Any{
-					'type': pyrt.box('string')
-				})
+	return mcptypes.new_tool(name: 'echo', description: 'Echo a word', input_schema: pyrt.box({
+		'type':       pyrt.box('object')
+		'properties': pyrt.box(map[string]Any{
+			'word': pyrt.box(map[string]Any{
+				'type': pyrt.box('string')
 			})
 		})
-	)
+	}))
 }
 
 fn main_func() {

@@ -14,11 +14,7 @@ fn many(text string, mode ?string) []&mcptypes.TextContent {
 }
 
 fn tools() []&mcptypes.Tool {
-	return [mcptypes.new_tool(
-		name:         'a'
-		description:  'b'
-		input_schema: pyrt.box({
-			'type': 'object'
-		})
-	)]
+	return [mcptypes.new_tool(name: 'a', description: 'b', input_schema: pyrt.box({
+		'type': 'object'
+	}))]
 }
